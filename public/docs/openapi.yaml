@@ -591,6 +591,10 @@ paths:
         order di-assign ke kurir. Timestamp (`picked_up_at`, `delivering_at`,
         `delivered_at`) diisi otomatis. Status shipment & riwayat pelacakan dibuat
         otomatis. Bila `latitude`/`longitude` dikirim, lokasi GPS kurir disimpan.
+        Foto `photo` opsional, disimpan sebagai bukti pickup saat `picked_up`
+        atau bukti pengiriman saat `delivered`. Saat `delivered`, foto wajib bila
+        order belum memiliki bukti pengiriman; jika tidak, respons `422` dengan
+        `error_code: delivery_proof_required`.
       requestBody:
         required: true
         content:
@@ -617,7 +621,11 @@ paths:
                 photo:
                   type: string
                   format: binary
-                  description: Bukti foto (wajib secara fungsional untuk picking_up/delivered)
+                  nullable: true
+                  description: >
+                    Bukti foto. Validasi: `nullable|file|image|mimes:jpeg,jpg,png,webp|max:5120`
+                    (maks 5MB). Wajib untuk `delivered` bila order belum memiliki
+                    bukti pengiriman.
       responses:
         '200':
           description: Status diperbarui
@@ -643,7 +651,22 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          description: >
+            Validasi gagal, atau foto bukti pengiriman belum diunggah saat
+            `status=delivered`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ValidationEnvelope'
+                  - allOf:
+                      - $ref: '#/components/schemas/ErrorEnvelope'
+                      - type: object
+                        properties:
+                          error_code:
+                            type: string
+                            enum: [delivery_proof_required]
+                            example: delivery_proof_required
 
   # ═══════════════════════════ SHIPMENTS ═══════════════════════════
   /shipments:
@@ -1214,7 +1237,10 @@ paths:
                             type: integer
                           work_status:
                             type: string
-                            enum: [online, offline]
+                            enum: [online, offline, busy, on_delivery]
+                            description: >
+                              `on_delivery` ditentukan sistem saat kurir memiliki
+                              order aktif dan tidak disimpan sebagai pilihan status.
                           latitude:
                             type: number
                             nullable: true
@@ -1235,7 +1261,7 @@ paths:
   /courier/status:
     put:
       tags: [Courier]
-      summary: Set status kerja kurir (online/offline)
+      summary: Set status kerja kurir
       requestBody:
         required: true
         content:
@@ -1247,6 +1273,10 @@ paths:
                 status:
                   type: string
                   enum: [online, offline, busy, on_delivery]
+                  description: >
+                    `on_delivery` ditentukan sistem saat kurir memiliki order aktif
+                    dan tidak disimpan sebagai pilihan status; nilai ini hanya
+                    menghasilkan status efektif pada respons.
                   example: online
                 latitude:
                   type: number
@@ -1269,7 +1299,10 @@ paths:
                         properties:
                           work_status:
                             type: string
-                            enum: [online, offline]
+                            enum: [online, offline, busy, on_delivery]
+                            description: >
+                              `on_delivery` ditentukan sistem saat kurir memiliki
+                              order aktif dan tidak disimpan sebagai pilihan status.
                           latitude:
                             type: number
                             nullable: true
@@ -3600,11 +3633,12 @@ paths:
 
     OrderStatus:
       type: string
-      enum: [assigned, picking_up, delivering, delivered, cancelled]
+      enum: [assigned, picking_up, picked_up, delivering, delivered, cancelled]
       description: |
         Status order:
         * `assigned` — kurir ditugaskan
         * `picking_up` — kurir menuju lokasi pengirim
+        * `picked_up` — paket diterima kurir dari pengirim
         * `delivering` — paket dalam perjalanan
         * `delivered` — paket terkirim
         * `cancelled` — dibatalkan
@@ -3876,6 +3910,19 @@ paths:
         longitude:
           type: number
           nullable: true
+        photo_url:
+          type: string
+          nullable: true
+          description: URL bukti foto; dikirim hanya saat bukti tersedia
+        photo_type:
+          type: string
+          nullable: true
+          enum: [pickup_proof, delivery_proof]
+        photo_taken_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Waktu pengambilan bukti dari timestamp order
         timestamp:
           type: string
           format: date-time
