@@ -21,7 +21,9 @@ use App\Modules\Refund\Services\RefundService;
 use App\Modules\TopUp\Models\TopupTransaction;
 use App\Modules\Wallet\Services\WalletFreezeService;
 use App\Modules\Wallet\Services\WalletLedgerManager;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 use Tests\Traits\CreatesPaymentWalletSchema;
@@ -458,9 +460,11 @@ class PaymentWalletSystemV1Test extends TestCase
         $this->assertFalse(\Illuminate\Support\Facades\Schema::hasColumn('wallet_ledger_entries', 'reference'));
 
         // Marking new order delivered synchronously records pending earning immediately (no queue worker needed)
+        Storage::fake('public');
         $this->postJson('/api/update-status-order', [
             'order_id' => $activeOrder->id,
             'status' => 'delivered',
+            'photo' => UploadedFile::fake()->image('proof.jpg'),
         ])->assertOk();
 
         $this->getJson('/api/v1/courier/wallet')
