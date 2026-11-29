@@ -224,7 +224,7 @@ class ProofPhotoTrackingTest extends TestCase
 
     public function test_timeline_includes_proof_metadata_for_picked_up_and_delivered(): void
     {
-        [, $shipment, $order] = $this->createOrderWithShipment(status: 'delivered');
+        [$customer, $shipment, $order] = $this->createOrderWithShipment(status: 'delivered');
 
         $pickupAt = now()->subHours(2)->startOfSecond();
         $deliveredAt = now()->subHour()->startOfSecond();
@@ -240,7 +240,7 @@ class ProofPhotoTrackingTest extends TestCase
         $this->createTimelineLog($shipment, 'delivered', $pickupAt->toDateTimeString());
         $this->createTimelineLog($shipment, 'picked_up', $deliveredAt->toDateTimeString());
 
-        $data = app(TrackingService::class)->getTrackingData($shipment->tracking_number);
+        $data = app(TrackingService::class)->getTrackingData($shipment->tracking_number, $customer);
         $timeline = $data['timeline'];
 
         $this->assertSame('picked_up', $timeline[0]['status']);
@@ -259,8 +259,8 @@ class ProofPhotoTrackingTest extends TestCase
     public function test_timeline_includes_only_own_order_proof(): void
     {
         [, $courier] = $this->createCourier(suffix: 'PHOTO');
-        [, $shipmentA, $orderA] = $this->createOrderWithShipment(status: 'picked_up', courier: $courier);
-        [, $shipmentB, $orderB] = $this->createOrderWithShipment(status: 'picked_up', courier: $courier);
+        [$customerA, $shipmentA, $orderA] = $this->createOrderWithShipment(status: 'picked_up', courier: $courier);
+        [$customerB, $shipmentB, $orderB] = $this->createOrderWithShipment(status: 'picked_up', courier: $courier);
 
         $pickupAtA = now()->subHours(3)->startOfSecond();
         $pickupAtB = now()->subHours(2)->startOfSecond();
@@ -278,8 +278,8 @@ class ProofPhotoTrackingTest extends TestCase
         $this->createTimelineLog($shipmentB, 'picked_up', $pickupAtB->toDateTimeString());
 
         $tracking = app(TrackingService::class);
-        $timelineA = $tracking->getTrackingData($shipmentA->tracking_number)['timeline'];
-        $timelineB = $tracking->getTrackingData($shipmentB->tracking_number)['timeline'];
+        $timelineA = $tracking->getTrackingData($shipmentA->tracking_number, $customerA)['timeline'];
+        $timelineB = $tracking->getTrackingData($shipmentB->tracking_number, $customerB)['timeline'];
 
         $this->assertSame(url('storage/orders/pickup/a.jpg'), $timelineA[0]['photo_url']);
         $this->assertSame(url('storage/orders/pickup/b.jpg'), $timelineB[0]['photo_url']);
@@ -289,6 +289,45 @@ class ProofPhotoTrackingTest extends TestCase
 
         $this->assertNotContains(url('storage/orders/pickup/b.jpg'), $photoUrlsA);
         $this->assertNotContains(url('storage/orders/pickup/a.jpg'), $photoUrlsB);
+    }
+
+    public function test_tracking_reveals_proof_metadata_only_to_authorized_viewers(): void
+    {
+        [$customer, $shipment, $order] = $this->createOrderWithShipment(status: 'picked_up');
+        $pickupAt = now()->subHour()->startOfSecond();
+
+        $order->update([
+            'pickup_photo' => 'orders/pickup/proof.jpg',
+            'picked_up_at' => $pickupAt,
+        ]);
+        $this->createTimelineLog($shipment, 'picked_up', $pickupAt->toDateTimeString());
+
+        $url = "/api/shipments/{$shipment->tracking_number}/tracking";
+
+        $guestTimeline = $this->getJson($url)->assertOk()->json('data.timeline');
+        $this->assertArrayNotHasKey('photo_url', $guestTimeline[0]);
+        $this->assertArrayNotHasKey('photo_type', $guestTimeline[0]);
+        $this->assertArrayNotHasKey('photo_taken_at', $guestTimeline[0]);
+
+        $outsider = User::create([
+            'name'     => 'Outsider ' . uniqid(),
+            'email'    => 'outsider_' . uniqid() . '@example.com',
+            'phone'    => '0814' . rand(10000000, 99999999),
+            'role'     => 'customer',
+            'password' => Hash::make('password123'),
+        ]);
+
+        Sanctum::actingAs($outsider);
+        $outsiderTimeline = $this->getJson($url)->assertOk()->json('data.timeline');
+        $this->assertArrayNotHasKey('photo_url', $outsiderTimeline[0]);
+        $this->assertArrayNotHasKey('photo_type', $outsiderTimeline[0]);
+        $this->assertArrayNotHasKey('photo_taken_at', $outsiderTimeline[0]);
+
+        Sanctum::actingAs($customer);
+        $authorizedTimeline = $this->getJson($url)->assertOk()->json('data.timeline');
+        $this->assertSame(url('storage/orders/pickup/proof.jpg'), $authorizedTimeline[0]['photo_url']);
+        $this->assertSame('pickup_proof', $authorizedTimeline[0]['photo_type']);
+        $this->assertSame($pickupAt->toIso8601String(), $authorizedTimeline[0]['photo_taken_at']);
     }
 
     public function test_delivered_without_photo_returns_422_and_keeps_status(): void
@@ -323,6 +362,45 @@ class ProofPhotoTrackingTest extends TestCase
         ])
             ->assertStatus(422)
             ->assertJsonValidationErrors(['photo']);
+    }
+
+    public function test_delivered_rejects_oversized_proof(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(suffix: 'BIGPHOTO');
+        [, , $order] = $this->createOrderWithShipment(status: 'delivering', courier: $courier);
+
+        Sanctum::actingAs($courierUser);
+        Storage::fake('public');
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+            'photo'    => UploadedFile::fake()->image('huge.jpg', 100, 100)->size(5121),
+        ])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['photo']);
+
+        $this->assertSame('delivering', $order->fresh()->status);
+        $this->assertCount(0, Storage::disk('public')->allFiles());
+    }
+
+    public function test_courier_cannot_upload_proof_for_another_couriers_order(): void
+    {
+        [$courierAUser] = $this->createCourier(suffix: 'A');
+        [, $courierB] = $this->createCourier(suffix: 'B');
+        [, , $order] = $this->createOrderWithShipment(status: 'delivering', courier: $courierB);
+
+        Sanctum::actingAs($courierAUser);
+        Storage::fake('public');
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+            'photo'    => UploadedFile::fake()->image('proof.jpg', 100, 100),
+        ])->assertStatus(403);
+
+        $this->assertSame('delivering', $order->fresh()->status);
+        $this->assertCount(0, Storage::disk('public')->allFiles());
     }
 
     public function test_delivered_with_valid_photo_stores_file_and_completes(): void

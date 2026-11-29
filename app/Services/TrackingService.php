@@ -175,7 +175,7 @@ class TrackingService
             ->with('courier')
             ->orderBy('created_at', 'asc')
             ->get()
-            ->map(function ($log) use ($pairedOrder) {
+            ->map(function ($log) use ($pairedOrder, $contactsAuthorized) {
                 $entry = [
                     'status'      => $log->status,
                     'label'       => $this->statusLabels[$log->status] ?? $log->status,
@@ -200,7 +200,7 @@ class TrackingService
                     $photoTakenAt = $pairedOrder->delivered_at;
                 }
 
-                if (!empty($photoPath)) {
+                if ($contactsAuthorized && !empty($photoPath)) {
                     $entry['photo_url'] = str_starts_with($photoPath, 'http')
                         ? $photoPath
                         : url('storage/' . $photoPath);
