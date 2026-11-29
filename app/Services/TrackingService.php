@@ -175,8 +175,8 @@ class TrackingService
             ->with('courier')
             ->orderBy('created_at', 'asc')
             ->get()
-            ->map(function ($log) {
-                return [
+            ->map(function ($log) use ($pairedOrder) {
+                $entry = [
                     'status'      => $log->status,
                     'label'       => $this->statusLabels[$log->status] ?? $log->status,
                     'description' => $log->description,
@@ -185,6 +185,30 @@ class TrackingService
                     'longitude'   => $log->longitude,
                     'timestamp'   => $log->created_at->toIso8601String(),
                 ];
+
+                $photoPath = null;
+                $photoType = null;
+                $photoTakenAt = null;
+
+                if ($pairedOrder && $log->status === 'picked_up') {
+                    $photoPath = $pairedOrder->pickup_photo;
+                    $photoType = 'pickup_proof';
+                    $photoTakenAt = $pairedOrder->picked_up_at;
+                } elseif ($pairedOrder && $log->status === 'delivered') {
+                    $photoPath = $pairedOrder->delivery_photo;
+                    $photoType = 'delivery_proof';
+                    $photoTakenAt = $pairedOrder->delivered_at;
+                }
+
+                if (!empty($photoPath)) {
+                    $entry['photo_url'] = str_starts_with($photoPath, 'http')
+                        ? $photoPath
+                        : url('storage/' . $photoPath);
+                    $entry['photo_type'] = $photoType;
+                    $entry['photo_taken_at'] = $photoTakenAt?->toIso8601String();
+                }
+
+                return $entry;
             });
 
         // Ambil lokasi terakhir kurir (jika ada)
