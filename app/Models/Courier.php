@@ -82,11 +82,13 @@ class Courier extends Model
             }
 
             if ($courier->isDirty('is_active') && ! $courier->isDirty('work_status')) {
+                $currentStatus = strtolower((string) ($courier->work_status ?? ''));
+
                 if (! $courier->is_active) {
-                    $courier->work_status = self::STATUS_OFFLINE;
-                } elseif ($courier->hasActiveOrder()) {
-                    $courier->work_status = self::STATUS_ON_DELIVERY;
-                } else {
+                    if (! in_array($currentStatus, [self::STATUS_BUSY, self::STATUS_OFFLINE], true)) {
+                        $courier->work_status = self::STATUS_OFFLINE;
+                    }
+                } elseif ($currentStatus === '' || $currentStatus === self::STATUS_ON_DELIVERY) {
                     $courier->work_status = self::STATUS_ONLINE;
                 }
 

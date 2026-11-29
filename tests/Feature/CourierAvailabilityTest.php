@@ -234,7 +234,7 @@ class CourierAvailabilityTest extends TestCase
         $this->assertTrue($availability->shouldSendPushOfferNotification($courier, $order1));
         $this->assertNotNull($availability->buildNewOrderOfferNotificationPayload($courier, $order1));
 
-        // 2. Terima order 1 -> berhasil dan status kurir otomatis berubah ke on_delivery
+        // 2. Terima order 1 -> status efektif on_delivery, pilihan tersimpan tetap online
         $this->patchJson('/api/update-status-order', [
             'order_id' => $order1->id,
             'status'   => 'assigned',
@@ -244,7 +244,8 @@ class CourierAvailabilityTest extends TestCase
             ->assertJsonPath('courier_status.work_status', 'on_delivery')
             ->assertJsonPath('courier_status.can_accept_orders', false);
 
-        $this->assertSame('on_delivery', $courier->fresh()->work_status);
+        $this->assertSame('on_delivery', $courier->fresh()->effectiveWorkStatus());
+        $this->assertSame('online', $courier->fresh()->work_status);
         $this->assertFalse($availability->shouldSendPushOfferNotification($courier, $order2));
         $this->assertNull($availability->buildNewOrderOfferNotificationPayload($courier, $order2));
 
@@ -269,6 +270,10 @@ class CourierAvailabilityTest extends TestCase
     public function test_busy_status_persists_across_all_active_delivery_stages_and_blocks_manual_override(): void
     {
         [$courierUser, $courier] = $this->createCourier(isActive: true, isVerified: true, suffix: 'B');
+        $courier->update([
+            'is_active'   => false,
+            'work_status' => Courier::STATUS_BUSY,
+        ]);
         [, , $order1] = $this->createOrderWithShipment(status: 'assigned', courier: $courier);
         [, , $order2] = $this->createOrderWithShipment();
 
@@ -281,6 +286,8 @@ class CourierAvailabilityTest extends TestCase
                 ->assertOk()
                 ->assertJsonPath('data.work_status', 'on_delivery')
                 ->assertJsonPath('data.can_accept_orders', false);
+
+            $this->assertSame('busy', $courier->fresh()->work_status);
 
             $this->getJson('/api/orders/available')
                 ->assertOk()
@@ -468,7 +475,8 @@ class CourierAvailabilityTest extends TestCase
         [$user3, $courier3] = $this->createCourier(isActive: true, isVerified: true, suffix: 'ADM');
         [, , $order3] = $this->createOrderWithShipment(status: 'picking_up', courier: $courier3);
         app(CourierAvailabilityService::class)->syncPersistedStatus($courier3->fresh());
-        $this->assertSame('on_delivery', $courier3->fresh()->work_status);
+        $this->assertSame('on_delivery', $courier3->fresh()->effectiveWorkStatus());
+        $this->assertSame('online', $courier3->fresh()->work_status);
 
         Sanctum::actingAs($user3);
         $this->postJson('/api/orders/cancel-assignment', [
@@ -517,6 +525,82 @@ class CourierAvailabilityTest extends TestCase
             Order::where('courier_id', $courier1->id)->whereIn('status', Order::ACTIVE_STATUSES)->count()
         );
         $this->assertNull($orderB->fresh()->courier_id);
+    }
+
+    public function test_manual_on_delivery_is_effective_not_persisted(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(isActive: true, isVerified: true, suffix: 'MD');
+
+        Sanctum::actingAs($courierUser);
+
+        $this->putJson('/api/courier/status', ['status' => Courier::STATUS_ON_DELIVERY])
+            ->assertOk()
+            ->assertJsonPath('data.work_status', 'on_delivery')
+            ->assertJsonPath('data.is_on_delivery', true);
+
+        $this->assertSame('online', $courier->fresh()->work_status);
+        $this->assertTrue((bool) $courier->fresh()->is_active);
+    }
+
+    public function test_completion_restores_last_explicit_busy_choice(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(isActive: true, isVerified: true, suffix: 'BSY-R');
+        $courier->update([
+            'is_active'   => false,
+            'work_status' => Courier::STATUS_BUSY,
+        ]);
+        [, , $order] = $this->createOrderWithShipment(status: 'assigned', courier: $courier);
+
+        Sanctum::actingAs($courierUser);
+
+        $this->assertSame('busy', $courier->fresh()->work_status);
+
+        foreach (['picked_up', 'delivering'] as $activeStatus) {
+            $this->patchJson('/api/update-status-order', [
+                'order_id' => $order->id,
+                'status'   => $activeStatus,
+            ])
+                ->assertOk()
+                ->assertJsonPath('courier_status.work_status', 'on_delivery')
+                ->assertJsonPath('courier_status.can_accept_orders', false);
+
+            $this->assertSame('busy', $courier->fresh()->work_status);
+        }
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+            'photo'    => UploadedFile::fake()->image('proof.jpg'),
+        ])
+            ->assertOk()
+            ->assertJsonPath('courier_status.work_status', 'busy')
+            ->assertJsonPath('courier_status.can_accept_orders', false);
+
+        $this->assertSame('busy', $courier->fresh()->work_status);
+        $this->assertSame('delivered', $order->fresh()->status);
+    }
+
+    public function test_offline_still_blocks_stale_offer_accept(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(isActive: true, isVerified: true, suffix: 'OFF-ST');
+        [, , $order] = $this->createOrderWithShipment();
+
+        Sanctum::actingAs($courierUser);
+
+        $this->putJson('/api/courier/status', ['status' => Courier::STATUS_OFFLINE])
+            ->assertOk()
+            ->assertJsonPath('data.work_status', 'offline');
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'assigned',
+        ])
+            ->assertStatus(409)
+            ->assertJsonPath('error_code', 'courier_offline');
+
+        $this->assertSame('pending', $order->fresh()->status);
+        $this->assertNull($order->fresh()->courier_id);
+        $this->assertSame('offline', $courier->fresh()->work_status);
     }
 
     public function test_ci_work_auto_assign_skips_offline_and_busy_couriers_and_assigns_at_most_one_order(): void

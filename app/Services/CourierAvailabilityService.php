@@ -89,7 +89,7 @@ class CourierAvailabilityService
             ];
         }
 
-        if ($workStatus === Courier::STATUS_OFFLINE || ! $courier->is_active) {
+        if ($workStatus === Courier::STATUS_OFFLINE || (! $courier->is_active && $workStatus !== Courier::STATUS_BUSY)) {
             return [
                 'allowed'      => false,
                 'work_status'  => Courier::STATUS_OFFLINE,
@@ -188,6 +188,12 @@ class CourierAvailabilityService
             : $knownActiveOrder;
 
         $targetStatus = $this->resolveWorkStatus($courier, $activeOrder);
+
+        // on_delivery adalah status efektif saat pesanan aktif, bukan pilihan kurir.
+        // Jangan menimpa work_status yang tersimpan; pilihan terakhir dipakai lagi setelah order selesai.
+        if ($targetStatus === Courier::STATUS_ON_DELIVERY) {
+            return $courier;
+        }
 
         if ($this->hasWorkStatusColumn()) {
             $updates = [];

@@ -212,29 +212,44 @@ class CourierController extends Controller
                 ], 403);
             }
 
-            $isOnline = $requestedStatus === Courier::STATUS_ONLINE;
-            $updateData = ['is_active' => $isOnline];
+            $isOnDeliveryRequest = $requestedStatus === Courier::STATUS_ON_DELIVERY;
 
-            if (Schema::hasColumn('couriers', 'work_status')) {
-                $updateData['work_status'] = $requestedStatus;
-            }
-            if (Schema::hasColumn('couriers', 'status_changed_at')) {
-                $updateData['status_changed_at'] = now();
+            // on_delivery tidak pernah disimpan. Status ini hanya efektif saat ada pesanan aktif.
+            if (! $isOnDeliveryRequest) {
+                $isOnline = $requestedStatus === Courier::STATUS_ONLINE;
+                $updateData = ['is_active' => $isOnline];
+
+                if (Schema::hasColumn('couriers', 'work_status')) {
+                    $updateData['work_status'] = $requestedStatus;
+                }
+                if (Schema::hasColumn('couriers', 'status_changed_at')) {
+                    $updateData['status_changed_at'] = now();
+                }
+
+                if ($request->filled('latitude') && $request->filled('longitude')) {
+                    $updateData['latitude'] = $request->latitude;
+                    $updateData['longitude'] = $request->longitude;
+                }
+
+                $lockedCourier->update($updateData);
             }
 
-            if ($request->filled('latitude') && $request->filled('longitude')) {
-                $updateData['latitude'] = $request->latitude;
-                $updateData['longitude'] = $request->longitude;
-            }
-
-            $lockedCourier->update($updateData);
             $freshCourier = $lockedCourier->fresh();
             $this->availabilityService->syncPersistedStatus($freshCourier, $activeOrder, checkDatabase: false);
+            $snapshot = $this->availabilityService->getAvailabilitySnapshot($freshCourier->fresh(), $activeOrder);
+
+            if ($isOnDeliveryRequest) {
+                $snapshot['work_status']  = Courier::STATUS_ON_DELIVERY;
+                $snapshot['is_online']    = false;
+                $snapshot['is_offline']   = false;
+                $snapshot['is_busy']      = true;
+                $snapshot['is_on_delivery'] = true;
+            }
 
             return response()->json([
                 'success' => true,
                 'message' => 'Status berhasil diperbarui.',
-                'data'    => $this->availabilityService->getAvailabilitySnapshot($freshCourier->fresh(), $activeOrder),
+                'data'    => $snapshot,
             ]);
         });
     }
