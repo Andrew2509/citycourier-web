@@ -8,8 +8,11 @@ use App\Models\Shipment;
 use App\Models\User;
 use App\Services\TrackingService;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 use Tests\Traits\CreatesPaymentWalletSchema;
 
@@ -286,5 +289,86 @@ class ProofPhotoTrackingTest extends TestCase
 
         $this->assertNotContains(url('storage/orders/pickup/b.jpg'), $photoUrlsA);
         $this->assertNotContains(url('storage/orders/pickup/a.jpg'), $photoUrlsB);
+    }
+
+    public function test_delivered_without_photo_returns_422_and_keeps_status(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(suffix: 'NOPHOTO');
+        [, , $order] = $this->createOrderWithShipment(status: 'delivering', courier: $courier);
+
+        Sanctum::actingAs($courierUser);
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+        ])
+            ->assertStatus(422)
+            ->assertJsonPath('error_code', 'delivery_proof_required');
+
+        $this->assertNotSame('delivered', $order->fresh()->status);
+    }
+
+    public function test_delivered_rejects_non_image_photo(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(suffix: 'BADPHOTO');
+        [, , $order] = $this->createOrderWithShipment(status: 'delivering', courier: $courier);
+
+        Sanctum::actingAs($courierUser);
+        Storage::fake('public');
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+            'photo'    => UploadedFile::fake()->create('proof.txt', 10, 'text/plain'),
+        ])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['photo']);
+    }
+
+    public function test_delivered_with_valid_photo_stores_file_and_completes(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(suffix: 'GOODPHOTO');
+        [, , $order] = $this->createOrderWithShipment(status: 'delivering', courier: $courier);
+
+        Sanctum::actingAs($courierUser);
+        Storage::fake('public');
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+            'photo'    => UploadedFile::fake()->image('proof.jpg', 100, 100),
+        ])->assertOk();
+
+        $fresh = $order->fresh();
+        $this->assertSame('delivered', $fresh->status);
+        Storage::disk('public')->assertExists($fresh->delivery_photo);
+    }
+
+    public function test_picked_up_retry_keeps_first_photo(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(suffix: 'RETRY');
+        [, , $order] = $this->createOrderWithShipment(status: 'picking_up', courier: $courier);
+
+        Sanctum::actingAs($courierUser);
+        Storage::fake('public');
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'picked_up',
+            'photo'    => UploadedFile::fake()->image('a.jpg', 100, 100),
+        ])->assertOk();
+
+        $firstPhoto = $order->fresh()->pickup_photo;
+        $this->assertNotNull($firstPhoto);
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'picked_up',
+            'photo'    => UploadedFile::fake()->image('b.jpg', 100, 100),
+        ])->assertOk();
+
+        $fresh = $order->fresh();
+        $this->assertSame($firstPhoto, $fresh->pickup_photo);
+        $this->assertCount(1, Storage::disk('public')->files('orders/pickup'));
     }
 }

@@ -183,6 +183,7 @@ class OrderController extends Controller
             'notes'        => 'nullable|string',
             'issue_reason' => 'nullable|string',
             'issue_notes'  => 'nullable|string',
+            'photo'        => 'nullable|file|image|mimes:jpeg,jpg,png,webp|max:5120',
         ]);
 
         if ($validator->fails()) {
@@ -325,8 +326,12 @@ class OrderController extends Controller
 
         // 3. Operasi pada pesanan yang sudah dimiliki kurir (dengan DB Transaction & Row Locking)
         $creditedOrderId = null;
+        $storedProofPath = null;
+        $proofStoreAttempted = false;
+        $proofStorageFailed = false;
 
-        $response = DB::transaction(function () use ($request, $courier, $newStatus, &$creditedOrderId) {
+        try {
+        $response = DB::transaction(function () use ($request, $courier, $newStatus, &$creditedOrderId, &$storedProofPath, &$proofStoreAttempted, &$proofStorageFailed) {
             $lockedCourier = Courier::where('id', $courier->id)->lockForUpdate()->first();
             $order = Order::where('id', $request->order_id)->lockForUpdate()->first();
 
@@ -382,37 +387,62 @@ class OrderController extends Controller
 
             // 4. Update data dan foto sesuai transisi status
             $previousOrderStatus = $order->status;
-            $updateData = ['status' => $newStatus];
 
-            if ($newStatus === 'picking_up') {
-                $updateData['pickup_started_at'] = $now;
-            } elseif ($newStatus === 'picked_up') {
-                $updateData['picked_up_at'] = $now;
-                if ($request->hasFile('photo')) {
-                    $updateData['pickup_photo'] = $request->file('photo')->store('orders/pickup', 'public');
-                }
-            } elseif ($newStatus === 'delivering') {
-                $updateData['delivering_at'] = $now;
-            } elseif ($newStatus === 'delivered') {
-                $updateData['delivered_at'] = $now;
-                if ($request->hasFile('photo')) {
-                    $updateData['delivery_photo'] = $request->file('photo')->store('orders/delivery', 'public');
-                }
-            } elseif ($newStatus === 'cancelled') {
-                $cancelReason = $request->issue_notes ?: ($request->issue_reason ?: ($request->notes ?: 'Dibatalkan oleh kurir'));
-                if ($request->filled('issue_reason')) {
-                    $updateData['issue_reason'] = $request->issue_reason;
-                }
-                if ($request->filled('issue_notes')) {
-                    $updateData['issue_notes'] = $request->issue_notes;
-                }
-                $updateData['cancelled_at'] = $now;
-                $updateData['cancelled_by'] = 'courier';
-                $updateData['cancellation_reason'] = $cancelReason;
-                $updateData['cancelled_from_status'] = $previousOrderStatus;
+            if ($newStatus === 'delivered' && empty($order->delivery_photo) && ! $request->hasFile('photo')) {
+                return response()->json([
+                    'success'    => false,
+                    'error_code' => 'delivery_proof_required',
+                    'message'    => 'Foto bukti pengiriman wajib diunggah sebelum menyelesaikan pesanan.',
+                ], 422);
             }
 
-            $order->update($updateData);
+            $updateData = ['status' => $newStatus];
+            $storedProofPath = null;
+
+            try {
+                if ($newStatus === 'picking_up') {
+                    $updateData['pickup_started_at'] = $now;
+                } elseif ($newStatus === 'picked_up') {
+                    $updateData['picked_up_at'] = $now;
+                    if ($request->hasFile('photo') && empty($order->pickup_photo)) {
+                        $proofStoreAttempted = true;
+                        $storedProofPath = $request->file('photo')->store('orders/pickup', 'public');
+                        $updateData['pickup_photo'] = $storedProofPath;
+                    }
+                } elseif ($newStatus === 'delivering') {
+                    $updateData['delivering_at'] = $now;
+                } elseif ($newStatus === 'delivered') {
+                    $updateData['delivered_at'] = $now;
+                    if ($request->hasFile('photo') && empty($order->delivery_photo)) {
+                        $proofStoreAttempted = true;
+                        $storedProofPath = $request->file('photo')->store('orders/delivery', 'public');
+                        $updateData['delivery_photo'] = $storedProofPath;
+                    }
+                } elseif ($newStatus === 'cancelled') {
+                    $cancelReason = $request->issue_notes ?: ($request->issue_reason ?: ($request->notes ?: 'Dibatalkan oleh kurir'));
+                    if ($request->filled('issue_reason')) {
+                        $updateData['issue_reason'] = $request->issue_reason;
+                    }
+                    if ($request->filled('issue_notes')) {
+                        $updateData['issue_notes'] = $request->issue_notes;
+                    }
+                    $updateData['cancelled_at'] = $now;
+                    $updateData['cancelled_by'] = 'courier';
+                    $updateData['cancellation_reason'] = $cancelReason;
+                    $updateData['cancelled_from_status'] = $previousOrderStatus;
+                }
+
+                $order->update($updateData);
+            } catch (\Throwable $e) {
+                if ($storedProofPath) {
+                    \Illuminate\Support\Facades\Storage::disk('public')->delete($storedProofPath);
+                    $storedProofPath = null;
+                }
+                if ($proofStoreAttempted) {
+                    $proofStorageFailed = true;
+                }
+                throw $e;
+            }
 
             // 5. Sinkronisasi ke Shipment & pembuatan log pelacakan
             if ($shipment) {
@@ -495,6 +525,16 @@ class OrderController extends Controller
         }
 
         return $response;
+        } catch (\Throwable $e) {
+            if ($proofStorageFailed) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Gagal menyimpan foto bukti. Status pesanan tidak berubah.',
+                ], 500);
+            }
+
+            throw $e;
+        }
     }
 
     /**

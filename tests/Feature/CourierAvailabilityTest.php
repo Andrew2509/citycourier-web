@@ -10,8 +10,10 @@ use App\Models\User;
 use App\Services\CourierAvailabilityService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 use Tests\Traits\CreatesPaymentWalletSchema;
@@ -25,6 +27,7 @@ class CourierAvailabilityTest extends TestCase
         parent::setUp();
 
         $this->setUpBaseTablesForWalletTests();
+        Storage::fake('public');
 
         Schema::table('couriers', function (Blueprint $table): void {
             if (! Schema::hasColumn('couriers', 'latitude')) {
@@ -398,6 +401,7 @@ class CourierAvailabilityTest extends TestCase
         $this->patchJson('/api/update-status-order', [
             'order_id' => $order1->id,
             'status'   => 'delivered',
+            'photo'    => UploadedFile::fake()->image('proof.jpg'),
         ])
             ->assertOk()
             ->assertJsonPath('courier_status.work_status', 'online')
