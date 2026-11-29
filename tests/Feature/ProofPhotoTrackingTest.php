@@ -371,4 +371,47 @@ class ProofPhotoTrackingTest extends TestCase
         $this->assertSame($firstPhoto, $fresh->pickup_photo);
         $this->assertCount(1, Storage::disk('public')->files('orders/pickup'));
     }
+
+    public function test_whitespace_only_stored_proof_does_not_satisfy_delivery_gate(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(suffix: 'BLANKPROOF');
+        [, , $order] = $this->createOrderWithShipment(status: 'delivering', courier: $courier);
+        $order->update(['delivery_photo' => '   ']);
+
+        Sanctum::actingAs($courierUser);
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+        ])
+            ->assertStatus(422)
+            ->assertJsonPath('error_code', 'delivery_proof_required');
+
+        $this->assertNotSame('delivered', $order->fresh()->status);
+    }
+
+    public function test_later_db_failure_after_storage_removes_stored_file(): void
+    {
+        [$courierUser, $courier] = $this->createCourier(suffix: 'DBFAIL');
+        [, , $order] = $this->createOrderWithShipment(status: 'delivering', courier: $courier);
+
+        Sanctum::actingAs($courierUser);
+        Storage::fake('public');
+
+        $this->mock(TrackingService::class, function ($mock): void {
+            $mock->shouldReceive('createStatusHistory')
+                ->andThrow(new \RuntimeException('simulated db failure'));
+        });
+
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status'   => 'delivered',
+            'photo'    => UploadedFile::fake()->image('proof.jpg', 100, 100),
+        ])->assertStatus(500);
+
+        $fresh = $order->fresh();
+        $this->assertNotSame('delivered', $fresh->status);
+        $this->assertNull($fresh->delivery_photo);
+        $this->assertCount(0, Storage::disk('public')->files('orders/delivery'));
+    }
 }

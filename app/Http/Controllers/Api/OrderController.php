@@ -331,7 +331,7 @@ class OrderController extends Controller
         $proofStorageFailed = false;
 
         try {
-        $response = DB::transaction(function () use ($request, $courier, $newStatus, &$creditedOrderId, &$storedProofPath, &$proofStoreAttempted, &$proofStorageFailed) {
+            $response = DB::transaction(function () use ($request, $courier, $newStatus, &$creditedOrderId, &$storedProofPath, &$proofStoreAttempted, &$proofStorageFailed) {
             $lockedCourier = Courier::where('id', $courier->id)->lockForUpdate()->first();
             $order = Order::where('id', $request->order_id)->lockForUpdate()->first();
 
@@ -388,7 +388,10 @@ class OrderController extends Controller
             // 4. Update data dan foto sesuai transisi status
             $previousOrderStatus = $order->status;
 
-            if ($newStatus === 'delivered' && empty($order->delivery_photo) && ! $request->hasFile('photo')) {
+            $deliveryPhotoBlank = trim((string) $order->delivery_photo) === '';
+            $pickupPhotoBlank = trim((string) $order->pickup_photo) === '';
+
+            if ($newStatus === 'delivered' && $deliveryPhotoBlank && ! $request->hasFile('photo')) {
                 return response()->json([
                     'success'    => false,
                     'error_code' => 'delivery_proof_required',
@@ -404,7 +407,7 @@ class OrderController extends Controller
                     $updateData['pickup_started_at'] = $now;
                 } elseif ($newStatus === 'picked_up') {
                     $updateData['picked_up_at'] = $now;
-                    if ($request->hasFile('photo') && empty($order->pickup_photo)) {
+                    if ($request->hasFile('photo') && $pickupPhotoBlank) {
                         $proofStoreAttempted = true;
                         $storedProofPath = $request->file('photo')->store('orders/pickup', 'public');
                         $updateData['pickup_photo'] = $storedProofPath;
@@ -413,7 +416,7 @@ class OrderController extends Controller
                     $updateData['delivering_at'] = $now;
                 } elseif ($newStatus === 'delivered') {
                     $updateData['delivered_at'] = $now;
-                    if ($request->hasFile('photo') && empty($order->delivery_photo)) {
+                    if ($request->hasFile('photo') && $deliveryPhotoBlank) {
                         $proofStoreAttempted = true;
                         $storedProofPath = $request->file('photo')->store('orders/delivery', 'public');
                         $updateData['delivery_photo'] = $storedProofPath;
@@ -433,16 +436,6 @@ class OrderController extends Controller
                 }
 
                 $order->update($updateData);
-            } catch (\Throwable $e) {
-                if ($storedProofPath) {
-                    \Illuminate\Support\Facades\Storage::disk('public')->delete($storedProofPath);
-                    $storedProofPath = null;
-                }
-                if ($proofStoreAttempted) {
-                    $proofStorageFailed = true;
-                }
-                throw $e;
-            }
 
             // 5. Sinkronisasi ke Shipment & pembuatan log pelacakan
             if ($shipment) {
@@ -518,13 +511,23 @@ class OrderController extends Controller
                     ? $this->availabilityService->getAvailabilitySnapshot($lockedCourier->fresh())
                     : null,
             ]);
-        });
+            } catch (\Throwable $e) {
+                if ($storedProofPath) {
+                    \Illuminate\Support\Facades\Storage::disk('public')->delete($storedProofPath);
+                    $storedProofPath = null;
+                }
+                if ($proofStoreAttempted) {
+                    $proofStorageFailed = true;
+                }
+                throw $e;
+            }
+            });
 
-        if ($creditedOrderId !== null) {
-            \App\Modules\Earnings\Jobs\CourierEarningJob::dispatchSync($creditedOrderId);
-        }
+            if ($creditedOrderId !== null) {
+                \App\Modules\Earnings\Jobs\CourierEarningJob::dispatchSync($creditedOrderId);
+            }
 
-        return $response;
+            return $response;
         } catch (\Throwable $e) {
             if ($proofStorageFailed) {
                 return response()->json([
