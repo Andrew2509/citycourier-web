@@ -3913,16 +3913,17 @@ paths:
         photo_url:
           type: string
           nullable: true
-          description: URL bukti foto; dikirim hanya saat bukti tersedia
+          description: URL bukti foto; dikirim hanya saat bukti tersedia dan penampil berwenang mengakses kontak pengiriman
         photo_type:
           type: string
           nullable: true
           enum: [pickup_proof, delivery_proof]
+          description: Jenis bukti foto; dikirim hanya saat bukti tersedia dan penampil berwenang mengakses kontak pengiriman
         photo_taken_at:
           type: string
           format: date-time
           nullable: true
-          description: Waktu pengambilan bukti dari timestamp order
+          description: Waktu pengambilan bukti dari timestamp order; dikirim hanya saat bukti tersedia dan penampil berwenang mengakses kontak pengiriman
         timestamp:
           type: string
           format: date-time
