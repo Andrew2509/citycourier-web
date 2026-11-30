@@ -318,8 +318,12 @@ class ShipmentController extends Controller
             ->with('success', 'Data pengiriman berhasil dihapus.');
     }
 
-    public function destroyAll()
+    public function destroyAll(Request $request)
     {
+        if ($request->input('confirmation') !== 'HAPUS SEMUA') {
+            return back()->with('error', 'Konfirmasi harus HAPUS SEMUA.');
+        }
+
         Shipment::query()->delete();
         return redirect()->route('admin.shipments.index')
             ->with('success', 'Semua data pengiriman berhasil dihapus.');

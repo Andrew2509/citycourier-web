@@ -167,8 +167,9 @@ class AdminBulkDeleteTest extends TestCase
 
     public function test_admin_can_delete_all_couriers(): void
     {
-        $this->createCourier('courier-bulk-1@city.test');
-        $this->createCourier('courier-bulk-2@city.test');
+        $courier1 = $this->createCourier('courier-bulk-1@city.test');
+        $courier2 = $this->createCourier('courier-bulk-2@city.test');
+        $userIds = [$courier1->user_id, $courier2->user_id];
 
         $this->actingAs($this->adminWithPermissions(['couriers.view', 'couriers.edit']))
             ->delete(route('admin.couriers.destroy-all'), ['confirmation' => 'HAPUS SEMUA'])
@@ -176,6 +177,7 @@ class AdminBulkDeleteTest extends TestCase
             ->assertSessionHas('success', 'Semua data kurir berhasil dihapus.');
 
         $this->assertSame(0, Courier::count());
+        $this->assertSame(2, User::whereIn('id', $userIds)->count());
     }
 
     public function test_courier_bulk_delete_rejects_wrong_confirmation(): void
@@ -224,7 +226,7 @@ class AdminBulkDeleteTest extends TestCase
         $this->createShipment('SHP-BULK-2');
 
         $this->actingAs($this->adminWithPermissions(['shipments.view', 'shipments.delete']))
-            ->delete(route('admin.shipments.destroy-all'))
+            ->delete(route('admin.shipments.destroy-all'), ['confirmation' => 'HAPUS SEMUA'])
             ->assertRedirect(route('admin.shipments.index'))
             ->assertSessionHas('success', 'Semua data pengiriman berhasil dihapus.');
 
@@ -240,6 +242,72 @@ class AdminBulkDeleteTest extends TestCase
             ->delete(route('admin.shipments.destroy-all'))
             ->assertRedirect(route('admin.dashboard'))
             ->assertSessionHas('error', 'Anda tidak memiliki izin untuk mengakses halaman ini.');
+
+        $this->assertSame(2, Shipment::count());
+    }
+
+    public function test_order_bulk_delete_rejects_missing_or_empty_confirmation(): void
+    {
+        $this->createOrder('ORD-BULK-7');
+        $this->createOrder('ORD-BULK-8');
+
+        $admin = $this->adminWithPermissions(['orders.view', 'orders.delete']);
+
+        $this->actingAs($admin)
+            ->delete(route('admin.orders.destroy-all'), [])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->actingAs($admin)
+            ->delete(route('admin.orders.destroy-all'), ['confirmation' => ''])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->assertSame(2, Order::count());
+    }
+
+    public function test_courier_bulk_delete_rejects_missing_or_empty_confirmation(): void
+    {
+        $this->createCourier('courier-bulk-7@city.test');
+        $this->createCourier('courier-bulk-8@city.test');
+
+        $admin = $this->adminWithPermissions(['couriers.view', 'couriers.edit']);
+
+        $this->actingAs($admin)
+            ->delete(route('admin.couriers.destroy-all'), [])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->actingAs($admin)
+            ->delete(route('admin.couriers.destroy-all'), ['confirmation' => ''])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->assertSame(2, Courier::count());
+    }
+
+    public function test_shipment_bulk_delete_rejects_wrong_confirmation(): void
+    {
+        $this->createShipment('SHP-BULK-5');
+        $this->createShipment('SHP-BULK-6');
+
+        $this->actingAs($this->adminWithPermissions(['shipments.view', 'shipments.delete']))
+            ->delete(route('admin.shipments.destroy-all'), ['confirmation' => 'hapus semua'])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->assertSame(2, Shipment::count());
+    }
+
+    public function test_shipment_bulk_delete_rejects_missing_or_empty_confirmation(): void
+    {
+        $this->createShipment('SHP-BULK-7');
+        $this->createShipment('SHP-BULK-8');
+
+        $admin = $this->adminWithPermissions(['shipments.view', 'shipments.delete']);
+
+        $this->actingAs($admin)
+            ->delete(route('admin.shipments.destroy-all'), [])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->actingAs($admin)
+            ->delete(route('admin.shipments.destroy-all'), ['confirmation' => ''])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
 
         $this->assertSame(2, Shipment::count());
     }
