@@ -85,6 +85,7 @@ Route::middleware('auth')->group(function () {
 
         // Orders
         Route::get('/orders', [AdminController::class, 'orders'])->name('orders');
+        Route::delete('/orders/delete-all', [AdminController::class, 'destroyAllOrders'])->name('orders.destroy-all');
         Route::get('/orders/{order}', [AdminController::class, 'orderDetail'])->name('orders.detail');
         Route::post('/orders/{order}/courier-cancel-decision', [AdminController::class, 'handleCourierCancelDecision'])->name('orders.courier-cancel-decision');
         Route::delete('/orders/{order}', [AdminController::class, 'destroyOrder'])->name('orders.destroy');

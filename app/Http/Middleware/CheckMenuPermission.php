@@ -78,6 +78,7 @@ class CheckMenuPermission
             'admin.orders' => 'orders.view',
             'admin.orders.detail' => 'orders.view',
             'admin.orders.destroy' => 'orders.delete',
+            'admin.orders.destroy-all' => 'orders.delete',
 
             // Shipments
             'admin.shipments.index' => 'shipments.view',

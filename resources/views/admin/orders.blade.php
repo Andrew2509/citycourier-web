@@ -14,6 +14,19 @@
             <span class="badge badge-gray text-xs">
                 Total: <strong class="text-slate-900 ml-1">{{ $orders->total() }}</strong> pesanan
             </span>
+            @canPerm('orders.delete')
+                <button type="button" class="btn btn-danger" onclick="openBulkDeleteModal()">
+                    <span class="cc-icon">delete_forever</span>
+                    Hapus Semua
+                </button>
+
+                @include('admin.partials.delete-all-confirm', [
+                    'action' => route('admin.orders.destroy-all'),
+                    'total' => $statusCounts['all'],
+                    'subject' => 'pesanan',
+                    'title' => 'Hapus Semua Pesanan?',
+                ])
+            @endcanPerm
         </div>
     </div>
 

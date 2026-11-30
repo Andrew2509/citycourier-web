@@ -1,0 +1,152 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Courier;
+use App\Models\Order;
+use App\Models\Shipment;
+use App\Models\User;
+use Illuminate\Support\Str;
+use Spatie\Permission\Models\Permission;
+use Spatie\Permission\Models\Role;
+use Tests\TestCase;
+use Tests\Traits\CreatesPaymentWalletSchema;
+
+class AdminBulkDeleteTest extends TestCase
+{
+    use CreatesPaymentWalletSchema;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->runPaymentWalletMigrations();
+        $this->setUpSpatiePermissionsForAdminTests();
+
+        foreach (config('admin_menus.menus', []) as $menu) {
+            foreach ($menu['actions'] ?? [] as $action) {
+                Permission::firstOrCreate([
+                    'name' => $menu['id'] . '.' . $action,
+                    'guard_name' => 'web',
+                ]);
+            }
+        }
+
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+    }
+
+    private function adminWithPermissions(array $permissions): User
+    {
+        $role = Role::firstOrCreate([
+            'name' => 'bulk-admin-' . Str::lower(Str::random(8)),
+            'guard_name' => 'web',
+        ]);
+
+        $role->syncPermissions(array_map(function (string $name): Permission {
+            return Permission::firstOrCreate(['name' => $name, 'guard_name' => 'web']);
+        }, $permissions));
+
+        $user = User::create([
+            'name' => 'Bulk Admin',
+            'email' => Str::lower(Str::random(8)) . '@city.test',
+            'role' => 'staff',
+        ]);
+        $user->assignRole($role);
+
+        return $user;
+    }
+
+    private function createOrder(string $number): Order
+    {
+        return Order::create([
+            'order_number' => $number,
+            'customer_name' => 'Customer ' . $number,
+            'customer_phone' => '081234567890',
+            'pickup_address' => 'Jl. Darmo No. 1',
+            'delivery_address' => 'Jl. Ahmad Yani No. 2',
+            'status' => 'pending',
+        ]);
+    }
+
+    private function createCourier(string $email): Courier
+    {
+        $user = User::create([
+            'name' => 'Courier ' . $email,
+            'email' => $email,
+            'role' => 'courier',
+        ]);
+
+        return Courier::create([
+            'user_id' => $user->id,
+            'vehicle_type' => 'motor',
+            'is_verified' => true,
+            'is_active' => true,
+        ]);
+    }
+
+    private function createShipment(string $number): Shipment
+    {
+        return Shipment::create([
+            'shipment_number' => $number,
+            'customer_name' => 'Customer ' . $number,
+            'customer_phone' => '081234567890',
+            'sender_name' => 'Sender',
+            'sender_phone' => '081234567891',
+            'receiver_name' => 'Receiver',
+            'receiver_phone' => '081234567892',
+            'status' => 'pending',
+        ]);
+    }
+
+    public function test_orders_page_shows_bulk_delete_button_only_with_orders_delete(): void
+    {
+        $this->actingAs($this->adminWithPermissions(['orders.view']))
+            ->get(route('admin.orders'))
+            ->assertStatus(200)
+            ->assertDontSee('Hapus Semua');
+
+        $this->actingAs($this->adminWithPermissions(['orders.view', 'orders.delete']))
+            ->get(route('admin.orders'))
+            ->assertStatus(200)
+            ->assertSee('Hapus Semua')
+            ->assertSee(route('admin.orders.destroy-all'), false)
+            ->assertSee('HAPUS SEMUA');
+    }
+
+    public function test_admin_can_delete_all_orders(): void
+    {
+        $this->createOrder('ORD-BULK-1');
+        $this->createOrder('ORD-BULK-2');
+
+        $this->actingAs($this->adminWithPermissions(['orders.view', 'orders.delete']))
+            ->delete(route('admin.orders.destroy-all'), ['confirmation' => 'HAPUS SEMUA'])
+            ->assertRedirect(route('admin.orders'))
+            ->assertSessionHas('success', 'Semua data pesanan berhasil dihapus.');
+
+        $this->assertSame(0, Order::count());
+    }
+
+    public function test_order_bulk_delete_rejects_wrong_confirmation(): void
+    {
+        $this->createOrder('ORD-BULK-3');
+        $this->createOrder('ORD-BULK-4');
+
+        $this->actingAs($this->adminWithPermissions(['orders.view', 'orders.delete']))
+            ->delete(route('admin.orders.destroy-all'), ['confirmation' => 'hapus semua'])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->assertSame(2, Order::count());
+    }
+
+    public function test_user_without_orders_delete_cannot_delete_all_orders(): void
+    {
+        $this->createOrder('ORD-BULK-5');
+        $this->createOrder('ORD-BULK-6');
+
+        $this->actingAs($this->adminWithPermissions(['orders.view']))
+            ->delete(route('admin.orders.destroy-all'), ['confirmation' => 'HAPUS SEMUA'])
+            ->assertRedirect(route('admin.dashboard'))
+            ->assertSessionHas('error', 'Anda tidak memiliki izin untuk mengakses halaman ini.');
+
+        $this->assertSame(2, Order::count());
+    }
+}

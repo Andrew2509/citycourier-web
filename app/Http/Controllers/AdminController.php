@@ -482,4 +482,25 @@ class AdminController extends Controller
         return redirect()->route('admin.orders')
             ->with('success', 'Pesanan berhasil dihapus.');
     }
+
+    private function validateBulkDeleteConfirmation(Request $request): ?\Illuminate\Http\RedirectResponse
+    {
+        if ($request->input('confirmation') === 'HAPUS SEMUA') {
+            return null;
+        }
+
+        return back()->with('error', 'Konfirmasi harus HAPUS SEMUA.');
+    }
+
+    public function destroyAllOrders(Request $request)
+    {
+        if ($redirect = $this->validateBulkDeleteConfirmation($request)) {
+            return $redirect;
+        }
+
+        Order::query()->delete();
+
+        return redirect()->route('admin.orders')
+            ->with('success', 'Semua data pesanan berhasil dihapus.');
+    }
 }
