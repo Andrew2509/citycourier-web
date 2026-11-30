@@ -15,6 +15,19 @@
                 <span class="cc-icon text-[18px]">add_circle</span>
                 <span>Tambah Pengiriman Baru</span>
             </a>
+            @canPerm('shipments.delete')
+                <button type="button" class="btn btn-danger" onclick="openBulkDeleteModal()">
+                    <span class="cc-icon">delete_forever</span>
+                    Hapus Semua
+                </button>
+
+                @include('admin.partials.delete-all-confirm', [
+                    'action' => route('admin.shipments.destroy-all'),
+                    'total' => $statusCounts['all'],
+                    'subject' => 'pengiriman',
+                    'title' => 'Hapus Semua Pengiriman?',
+                ])
+            @endcanPerm
             <span class="badge badge-gray text-xs">
                 Total: <strong class="text-slate-900 ml-1">{{ $shipments->total() }}</strong> pengiriman
             </span>

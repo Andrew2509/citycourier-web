@@ -202,4 +202,45 @@ class AdminBulkDeleteTest extends TestCase
 
         $this->assertSame(2, Courier::count());
     }
+
+    public function test_shipments_page_shows_bulk_delete_button_only_with_shipments_delete(): void
+    {
+        $this->actingAs($this->adminWithPermissions(['shipments.view']))
+            ->get(route('admin.shipments.index'))
+            ->assertStatus(200)
+            ->assertDontSee('Hapus Semua');
+
+        $this->actingAs($this->adminWithPermissions(['shipments.view', 'shipments.delete']))
+            ->get(route('admin.shipments.index'))
+            ->assertStatus(200)
+            ->assertSee('Hapus Semua')
+            ->assertSee(route('admin.shipments.destroy-all'), false)
+            ->assertSee('HAPUS SEMUA');
+    }
+
+    public function test_admin_can_delete_all_shipments_through_existing_endpoint(): void
+    {
+        $this->createShipment('SHP-BULK-1');
+        $this->createShipment('SHP-BULK-2');
+
+        $this->actingAs($this->adminWithPermissions(['shipments.view', 'shipments.delete']))
+            ->delete(route('admin.shipments.destroy-all'))
+            ->assertRedirect(route('admin.shipments.index'))
+            ->assertSessionHas('success', 'Semua data pengiriman berhasil dihapus.');
+
+        $this->assertSame(0, Shipment::count());
+    }
+
+    public function test_user_without_shipments_delete_cannot_delete_all_shipments(): void
+    {
+        $this->createShipment('SHP-BULK-3');
+        $this->createShipment('SHP-BULK-4');
+
+        $this->actingAs($this->adminWithPermissions(['shipments.view']))
+            ->delete(route('admin.shipments.destroy-all'))
+            ->assertRedirect(route('admin.dashboard'))
+            ->assertSessionHas('error', 'Anda tidak memiliki izin untuk mengakses halaman ini.');
+
+        $this->assertSame(2, Shipment::count());
+    }
 }
