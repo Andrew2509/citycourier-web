@@ -503,4 +503,16 @@ class AdminController extends Controller
         return redirect()->route('admin.orders')
             ->with('success', 'Semua data pesanan berhasil dihapus.');
     }
+
+    public function destroyAllCouriers(Request $request)
+    {
+        if ($redirect = $this->validateBulkDeleteConfirmation($request)) {
+            return $redirect;
+        }
+
+        Courier::query()->delete();
+
+        return redirect()->route('admin.couriers')
+            ->with('success', 'Semua data kurir berhasil dihapus.');
+    }
 }

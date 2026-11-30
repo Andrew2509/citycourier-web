@@ -90,6 +90,19 @@
                 <span class="cc-icon">person_add</span>
                 <span>Tambah Kurir</span>
             </button>
+            @canPerm('couriers.edit')
+                <button type="button" class="btn btn-danger" onclick="openBulkDeleteModal()">
+                    <span class="cc-icon">delete_forever</span>
+                    Hapus Semua
+                </button>
+
+                @include('admin.partials.delete-all-confirm', [
+                    'action' => route('admin.couriers.destroy-all'),
+                    'total' => $stats['total'],
+                    'subject' => 'kurir',
+                    'title' => 'Hapus Semua Kurir?',
+                ])
+            @endcanPerm
         </div>
     </div>
 

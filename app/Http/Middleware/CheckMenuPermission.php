@@ -70,6 +70,7 @@ class CheckMenuPermission
             'admin.couriers' => 'couriers.view',
             'admin.couriers.export' => 'couriers.view',
             'admin.couriers.store' => 'couriers.create',
+            'admin.couriers.destroy-all' => 'couriers.edit',
             'admin.couriers.update' => 'couriers.edit',
             'admin.couriers.verify' => 'couriers.edit',
             'admin.couriers.toggle-active' => 'couriers.edit',

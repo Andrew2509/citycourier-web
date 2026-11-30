@@ -149,4 +149,57 @@ class AdminBulkDeleteTest extends TestCase
 
         $this->assertSame(2, Order::count());
     }
+
+    public function test_couriers_page_shows_bulk_delete_button_only_with_couriers_edit(): void
+    {
+        $this->actingAs($this->adminWithPermissions(['couriers.view']))
+            ->get(route('admin.couriers'))
+            ->assertStatus(200)
+            ->assertDontSee('Hapus Semua');
+
+        $this->actingAs($this->adminWithPermissions(['couriers.view', 'couriers.edit']))
+            ->get(route('admin.couriers'))
+            ->assertStatus(200)
+            ->assertSee('Hapus Semua')
+            ->assertSee(route('admin.couriers.destroy-all'), false)
+            ->assertSee('HAPUS SEMUA');
+    }
+
+    public function test_admin_can_delete_all_couriers(): void
+    {
+        $this->createCourier('courier-bulk-1@city.test');
+        $this->createCourier('courier-bulk-2@city.test');
+
+        $this->actingAs($this->adminWithPermissions(['couriers.view', 'couriers.edit']))
+            ->delete(route('admin.couriers.destroy-all'), ['confirmation' => 'HAPUS SEMUA'])
+            ->assertRedirect(route('admin.couriers'))
+            ->assertSessionHas('success', 'Semua data kurir berhasil dihapus.');
+
+        $this->assertSame(0, Courier::count());
+    }
+
+    public function test_courier_bulk_delete_rejects_wrong_confirmation(): void
+    {
+        $this->createCourier('courier-bulk-3@city.test');
+        $this->createCourier('courier-bulk-4@city.test');
+
+        $this->actingAs($this->adminWithPermissions(['couriers.view', 'couriers.edit']))
+            ->delete(route('admin.couriers.destroy-all'), ['confirmation' => 'HAPUS SEMUA '])
+            ->assertSessionHas('error', 'Konfirmasi harus HAPUS SEMUA.');
+
+        $this->assertSame(2, Courier::count());
+    }
+
+    public function test_user_without_couriers_edit_cannot_delete_all_couriers(): void
+    {
+        $this->createCourier('courier-bulk-5@city.test');
+        $this->createCourier('courier-bulk-6@city.test');
+
+        $this->actingAs($this->adminWithPermissions(['couriers.view']))
+            ->delete(route('admin.couriers.destroy-all'), ['confirmation' => 'HAPUS SEMUA'])
+            ->assertRedirect(route('admin.dashboard'))
+            ->assertSessionHas('error', 'Anda tidak memiliki izin untuk mengakses halaman ini.');
+
+        $this->assertSame(2, Courier::count());
+    }
 }
