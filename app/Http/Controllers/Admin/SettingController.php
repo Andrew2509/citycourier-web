@@ -42,7 +42,7 @@ class SettingController extends Controller
         $rajaongkir = [
             'api_key' => Setting::get('rajaongkir_api_key', env('RAJAONGKIR_API_KEY')),
             'account_type' => Setting::get('rajaongkir_account_type', env('RAJAONGKIR_ACCOUNT_TYPE', 'starter')),
-            'provider' => Setting::get('rajaongkir_provider', 'rajaongkir'),
+            'provider' => Setting::get('rajaongkir_provider', env('RAJAONGKIR_PROVIDER', 'komerce')),
         ];
         $rajaongkir_sandbox = Setting::get('rajaongkir_sandbox');
 
@@ -456,13 +456,15 @@ class SettingController extends Controller
      */
     public function rajaongkir()
     {
-        $settings = [
+        $rajaongkir = [
             'api_key' => Setting::get('rajaongkir_api_key', env('RAJAONGKIR_API_KEY')),
             'account_type' => Setting::get('rajaongkir_account_type', env('RAJAONGKIR_ACCOUNT_TYPE', 'starter')),
-            'provider' => Setting::get('rajaongkir_provider', 'rajaongkir'),
+            'provider' => Setting::get('rajaongkir_provider', env('RAJAONGKIR_PROVIDER', 'komerce')),
         ];
+        $rajaongkir_sandbox = Setting::get('rajaongkir_sandbox');
+        $settings = $rajaongkir;
 
-        return view('admin.settings.rajaongkir', compact('settings'));
+        return view('admin.settings.rajaongkir', compact('rajaongkir', 'rajaongkir_sandbox', 'settings'));
     }
 
     /**
@@ -472,58 +474,87 @@ class SettingController extends Controller
     {
         $request->validate([
             'rajaongkir_api_key' => 'required|string',
-            'rajaongkir_account_type' => 'required|in:starter,basic,pro',
+            'rajaongkir_account_type' => 'nullable|in:starter,basic,pro',
             'rajaongkir_provider' => 'required|in:rajaongkir,komerce',
         ]);
 
-        Setting::set('rajaongkir_api_key', $request->rajaongkir_api_key, 'rajaongkir');
-        Setting::set('rajaongkir_account_type', $request->rajaongkir_account_type, 'rajaongkir');
-        Setting::set('rajaongkir_provider', $request->rajaongkir_provider, 'rajaongkir');
+        Setting::set('rajaongkir_api_key', trim((string) $request->rajaongkir_api_key), 'rajaongkir');
+        Setting::set('rajaongkir_account_type', (string) ($request->rajaongkir_account_type ?: 'starter'), 'rajaongkir');
+        Setting::set('rajaongkir_provider', (string) $request->rajaongkir_provider, 'rajaongkir');
         Setting::set('rajaongkir_sandbox', $request->has('rajaongkir_sandbox') ? 1 : 0, 'rajaongkir');
+
+        \Illuminate\Support\Facades\Cache::forget('ro_provinces_list');
 
         return redirect()->back()->with('success', 'Pengaturan RajaOngkir berhasil diperbarui.');
     }
 
     /**
      * Test the RajaOngkir connection.
+     * Menerima override dari form request agar Admin dapat menguji sebelum menyimpan.
      */
-    public function testRajaongkir(RajaOngkirService $service)
+    public function testRajaongkir(Request $request)
     {
         try {
-            if ($service->getProvider() === 'komerce') {
-                $response = $service->searchDestination('Jakarta');
-            } else {
-                $response = $service->getProvinces();
+            $override = [];
+            if ($request->filled('rajaongkir_api_key')) {
+                $override['api_key'] = trim((string) $request->input('rajaongkir_api_key'));
+            }
+            if ($request->filled('rajaongkir_account_type')) {
+                $override['account_type'] = (string) $request->input('rajaongkir_account_type');
+            }
+            if ($request->filled('rajaongkir_provider')) {
+                $provider = (string) $request->input('rajaongkir_provider');
+                if (in_array($provider, ['komerce', 'rajaongkir'], true)) {
+                    $override['provider'] = $provider;
+                }
+            }
+            if ($request->has('rajaongkir_sandbox')) {
+                $override['sandbox'] = $request->boolean('rajaongkir_sandbox');
             }
 
-            // Standard RajaOngkir logic
+            $service = new RajaOngkirService($override);
+
+            if (! $service->hasApiKey()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'API Key RajaOngkir wajib diisi sebelum melakukan tes koneksi.',
+                ], 422);
+            }
+
+            $response = $service->getProvinces();
+
+            // Standard RajaOngkir (legacy v1)
             if (isset($response['rajaongkir']['status']['code']) && $response['rajaongkir']['status']['code'] == 200) {
-                $count = count($response['rajaongkir']['results']);
+                $results = is_array($response['rajaongkir']['results'] ?? null)
+                    ? $response['rajaongkir']['results']
+                    : [];
+                $count = count($results);
 
                 return response()->json([
                     'success' => true,
-                    'message' => "Koneksi Berhasil! Terdeteksi $count provinsi.",
-                    'data' => array_slice($response['rajaongkir']['results'], 0, 5),
+                    'message' => "Koneksi Berhasil! Terdeteksi {$count} provinsi.",
+                    'data' => array_slice($results, 0, 5),
                 ]);
             }
 
-            // Komerce logic (New platform structure)
-            $isKomerceSuccess = (isset($response['status']) && $response['status'] == true) ||
-                               (isset($response['meta']['status']) && $response['meta']['status'] == 'success');
+            // Komerce (RajaOngkir V2)
+            $isKomerceSuccess = (isset($response['status']) && $response['status'] === true)
+                || (isset($response['meta']['status']) && $response['meta']['status'] === 'success')
+                || (isset($response['meta']['code']) && (int) $response['meta']['code'] === 200);
 
             if ($isKomerceSuccess) {
-                $count = count($response['data']);
+                $items = is_array($response['data'] ?? null) ? $response['data'] : [];
+                $count = count($items);
 
                 return response()->json([
                     'success' => true,
-                    'message' => "Koneksi Berhasil (Komerce)! Terdeteksi $count provinsi.",
-                    'data' => array_slice($response['data'], 0, 5),
+                    'message' => "Koneksi Berhasil (RajaOngkir Komerce V2)! Terdeteksi {$count} provinsi.",
+                    'data' => array_slice($items, 0, 5),
                 ]);
             }
 
             // Handle Failures
             $errorMessage = 'Kesalahan tidak diketahui';
-            $statusCode = 400;
 
             if (isset($response['meta']['message'])) {
                 $errorMessage = $response['meta']['message'];
@@ -534,18 +565,32 @@ class SettingController extends Controller
             } elseif (is_string($response)) {
                 $errorMessage = $response;
             } else {
-                $errorMessage = json_encode($response);
+                $errorMessage = json_encode($response) ?: 'Response Kosong atau Tidak Valid';
             }
 
-            // If empty response or unexpected structure
-            if (! $response || (isset($response['status']) && $response['status'] == false) || (isset($response['meta']['status']) && $response['meta']['status'] == 'failed')) {
+            if (! $response || (isset($response['status']) && $response['status'] === false) || (isset($response['meta']['status']) && $response['meta']['status'] === 'failed')) {
                 $errorMessage = $response['meta']['message'] ?? ($response['message'] ?? ($response['error'] ?? 'Response Kosong atau Tidak Valid'));
+            }
+
+            $hint = null;
+            if (
+                $service->getProvider() !== 'komerce'
+                && (
+                    str_contains($errorMessage, 'timed out')
+                    || str_contains($errorMessage, 'cURL error 28')
+                    || str_contains($errorMessage, 'api.rajaongkir.com')
+                )
+            ) {
+                $hint = 'Endpoint lama api.rajaongkir.com sudah tidak aktif (deprecated). Ubah Driver Provider ke "RajaOngkir Komerce (V2)" dan gunakan API Key dari dashboard Komerce (rajaongkir.komerce.id).';
             }
 
             return response()->json([
                 'success' => false,
-                'message' => 'Koneksi Gagal: '.$errorMessage,
-                'raw' => $response, // For debugging
+                'message' => 'Koneksi Gagal: '.$errorMessage.($hint ? ' — '.$hint : ''),
+                'hint' => $hint,
+                'provider' => $service->getProvider(),
+                'endpoint' => $service->getBaseUrl(),
+                'raw' => $response,
             ], 400);
 
         } catch (\Exception $e) {

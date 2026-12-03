@@ -128,4 +128,34 @@ class PublicShippingRegionTest extends TestCase
             ->assertStatus(503)
             ->assertJsonPath('error_code', 'PROVIDER_DISABLED');
     }
+
+    public function test_rajaongkir_service_defaults_to_komerce_and_supports_runtime_override(): void
+    {
+        Setting::where('key', 'rajaongkir_provider')->delete();
+
+        $defaultService = new \App\Services\RajaOngkirService();
+        $this->assertSame('komerce', $defaultService->getProvider());
+        $this->assertSame('https://rajaongkir.komerce.id/api/v1', $defaultService->getBaseUrl());
+
+        Http::fake([
+            'https://rajaongkir.komerce.id/api/v1/destination/province' => Http::response([
+                'meta' => ['code' => 200, 'status' => 'success'],
+                'data' => [
+                    ['id' => 11, 'name' => 'Jawa Timur'],
+                ],
+            ], 200),
+        ]);
+
+        $overrideService = new \App\Services\RajaOngkirService([
+            'api_key' => '  custom-komerce-key  ',
+            'provider' => 'komerce',
+        ]);
+        $result = $overrideService->getProvinces();
+
+        $this->assertSame('success', $result['meta']['status'] ?? null);
+        Http::assertSent(function ($request) {
+            return $request->url() === 'https://rajaongkir.komerce.id/api/v1/destination/province'
+                && $request->hasHeader('key', 'custom-komerce-key');
+        });
+    }
 }

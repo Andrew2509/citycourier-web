@@ -182,39 +182,55 @@
                         Data acuan ongkos kirim standar antarkecamatan dan antarkota untuk pengiriman kargo dan pengiriman drop point ke drop point.
                     </p>
 
-                    <form method="POST" action="{{ route('admin.settings.rajaongkir.update') }}" class="space-y-3 pt-1">
+                    <form method="POST" action="{{ route('admin.settings.rajaongkir.update') }}" id="rajaongkirForm" class="space-y-3 pt-1">
                         @csrf
-                        {{-- Field wajib yang tidak tampil di kartu, dipertahankan dari nilai tersimpan --}}
-                        <input type="hidden" name="rajaongkir_provider" value="{{ $rajaongkir['provider'] ?? 'rajaongkir' }}">
                         @if(!empty($rajaongkir_sandbox))
                             <input type="hidden" name="rajaongkir_sandbox" value="1">
                         @endif
 
                         <div>
-                            <label class="form-label text-xs">API Key RajaOngkir</label>
+                            <label class="form-label text-xs">API Key RajaOngkir / Komerce</label>
                             <input type="text"
                                    name="rajaongkir_api_key"
                                    value="{{ $rajaongkir['api_key'] ?? '' }}"
-                                   placeholder="Key akun RajaOngkir..."
+                                   placeholder="Key akun Komerce / RajaOngkir..."
                                    class="form-input font-mono text-xs">
                         </div>
 
-                        <div>
-                            <label class="form-label text-xs">Tipe Akun</label>
-                            <select name="rajaongkir_account_type" class="form-select text-xs">
-                                <option value="starter" {{ ($rajaongkir['account_type'] ?? '') === 'starter' ? 'selected' : '' }}>Starter (Gratis)</option>
-                                <option value="basic" {{ ($rajaongkir['account_type'] ?? '') === 'basic' ? 'selected' : '' }}>Basic</option>
-                                <option value="pro" {{ ($rajaongkir['account_type'] ?? '') === 'pro' ? 'selected' : '' }}>Pro (Mendukung Kecamatan)</option>
-                            </select>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                                <label class="form-label text-xs">Driver Provider</label>
+                                <select name="rajaongkir_provider" class="form-select text-xs">
+                                    <option value="komerce" {{ ($rajaongkir['provider'] ?? 'komerce') === 'komerce' ? 'selected' : '' }}>RajaOngkir Komerce (V2 - Aktif)</option>
+                                    <option value="rajaongkir" {{ ($rajaongkir['provider'] ?? 'komerce') === 'rajaongkir' ? 'selected' : '' }}>Legacy (api.rajaongkir.com - Deprecated)</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="form-label text-xs">Tipe Akun (Legacy)</label>
+                                <select name="rajaongkir_account_type" class="form-select text-xs">
+                                    <option value="starter" {{ ($rajaongkir['account_type'] ?? 'starter') === 'starter' ? 'selected' : '' }}>Starter (Gratis)</option>
+                                    <option value="basic" {{ ($rajaongkir['account_type'] ?? 'starter') === 'basic' ? 'selected' : '' }}>Basic</option>
+                                    <option value="pro" {{ ($rajaongkir['account_type'] ?? 'starter') === 'pro' ? 'selected' : '' }}>Pro (Kecamatan)</option>
+                                </select>
+                            </div>
                         </div>
 
-                        <div class="flex items-center justify-between pt-2">
+                        <div id="rajaongkirTestResult" class="hidden rounded-md p-2.5 text-xs leading-relaxed"></div>
+
+                        <div class="flex items-center justify-between pt-2 gap-2">
                             <a href="{{ route('admin.settings.rajaongkir') }}" class="text-xs text-primary-700 hover:underline font-medium inline-flex items-center gap-1">
                                 Konfigurasi Lengkap &rarr;
                             </a>
-                            <button type="submit" class="btn btn-sm btn-primary">
-                                Simpan RajaOngkir
-                            </button>
+                            <div class="flex items-center gap-2">
+                                <button type="button"
+                                        onclick="testPaymentGateway('RajaOngkir', '{{ route('admin.settings.rajaongkir.test') }}', 'rajaongkirForm', 'rajaongkirTestResult')"
+                                        class="btn btn-sm btn-secondary">
+                                    Test Koneksi
+                                </button>
+                                <button type="submit" class="btn btn-sm btn-primary">
+                                    Simpan RajaOngkir
+                                </button>
+                            </div>
                         </div>
                     </form>
                 </div>
