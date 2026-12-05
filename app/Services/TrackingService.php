@@ -292,6 +292,8 @@ class TrackingService
                         'vehicle_plate'       => $courierVehiclePlate,
                         'plate_number'        => $courierVehiclePlate,
                         'vehicle_description' => $courierVehicleDesc,
+                        'rating_avg'          => $courier->rating_avg !== null ? (float) $courier->rating_avg : null,
+                        'rating_count'        => (int) ($courier->rating_count ?? 0),
                     ];
                 }
             }
@@ -325,15 +327,42 @@ class TrackingService
         $cancelEval = $shipment->evaluateCustomerCancellation();
         $pickupScheduledAt = $shipment->getPickupScheduledAtJakarta();
 
+        $reviewData = null;
+        $hasReview = false;
+        if (\Illuminate\Support\Facades\Schema::hasTable('courier_reviews')) {
+            $review = \App\Models\CourierReview::where('shipment_id', $shipment->id)
+                ->when($pairedOrder, fn ($q) => $q->orWhere('order_id', $pairedOrder->id))
+                ->with(['customer', 'order', 'shipment'])
+                ->first();
+            if ($review) {
+                $hasReview = true;
+                $reviewData = $review->toApiArray(false);
+            }
+        }
+
+        $isOwnerViewer = $viewer !== null && (
+            ($shipment->user_id !== null && (int) $shipment->user_id === (int) $viewer->id)
+            || ($shipment->user_id === null && $contactsAuthorized)
+        );
+        $canReview = $isOwnerViewer
+            && strtolower((string) $shipment->status) === 'delivered'
+            && $courierDetails !== null
+            && !$hasReview;
+
         return [
+            'id'                        => $shipment->id,
+            'shipment_id'               => $shipment->id,
+            'order_id'                  => $pairedOrder?->id,
             'tracking_number'           => $shipment->tracking_number,
             'shipment_number'           => $shipment->shipment_number,
             'status'                    => $shipment->status,
             'status_label'              => $this->statusLabels[$shipment->status] ?? $shipment->status,
             'contacts_authorized'       => $contactsAuthorized,
             'customer_name'             => $shipment->customer_name,
+            'order_owner_name'          => $shipment->order_owner_name,
             'customer_phone'            => $contactsAuthorized ? $shipment->customer_phone : null,
-            'sender_name'               => $shipment->sender_name,
+            'pickup_contact_name'       => $shipment->pickup_contact_name,
+            'sender_name'               => $shipment->pickup_contact_name,
             'sender_phone'              => $contactsAuthorized ? $shipment->sender_phone : null,
             'receiver_name'             => $shipment->receiver_name,
             'receiver_phone'            => $contactsAuthorized ? $shipment->receiver_phone : null,
@@ -345,6 +374,14 @@ class TrackingService
             'pickup_scheduled_at'       => $pickupScheduledAt?->toIso8601String(),
             'pickup_time'               => $shipment->pickup_time,
             'schedule_pickup_text'      => $shipment->schedule_pickup_text ?? 'Sekarang',
+            'created_at'                => $shipment->created_at?->toIso8601String(),
+            'pickup_started_at'         => $pairedOrder?->pickup_started_at?->toIso8601String(),
+            'picked_up_at'              => $pairedOrder?->picked_up_at?->toIso8601String(),
+            'delivering_at'             => $pairedOrder?->delivering_at?->toIso8601String(),
+            'delivered_at'              => $pairedOrder?->delivered_at?->toIso8601String(),
+            'has_review'                => $hasReview,
+            'can_review'                => $canReview,
+            'review'                    => $reviewData,
             'can_customer_cancel'       => $cancelEval['allowed'],
             'cancellation_block_reason' => $cancelEval['reason_code'],
             'cancellation_block_message'=> $cancelEval['message'],

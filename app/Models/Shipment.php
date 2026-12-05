@@ -24,7 +24,7 @@ class Shipment extends Model
 
     protected $fillable = [
         'shipment_number', 'user_id', 'customer_name', 'customer_phone',
-        'sender_name', 'sender_phone', 'sender_address',
+        'sender_name', 'pickup_contact_name', 'sender_phone', 'sender_address',
         'sender_latitude', 'sender_longitude',
         'origin_name', 'origin_id',
         'receiver_name', 'receiver_phone', 'receiver_address',
@@ -74,7 +74,37 @@ class Shipment extends Model
         'cancellation_block_reason',
         'minutes_until_pickup',
         'cancelled_by_label',
+        'order_owner_name',
+        'pickup_contact_name',
     ];
+
+    public function getOrderOwnerNameAttribute(): string
+    {
+        $userName = $this->relationLoaded('user') ? trim((string) ($this->user?->name ?? '')) : '';
+        if ($userName !== '') {
+            return $userName;
+        }
+        $customerName = trim((string) ($this->attributes['customer_name'] ?? ''));
+        if ($customerName !== '') {
+            return $customerName;
+        }
+
+        return trim((string) ($this->attributes['sender_name'] ?? 'Pengirim'));
+    }
+
+    public function getPickupContactNameAttribute($value): string
+    {
+        $contact = trim((string) ($value ?? ''));
+        if ($contact !== '') {
+            return $contact;
+        }
+        $sender = trim((string) ($this->attributes['sender_name'] ?? ''));
+        if ($sender !== '') {
+            return $sender;
+        }
+
+        return $this->order_owner_name;
+    }
 
     public function payments(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
@@ -84,6 +114,11 @@ class Shipment extends Model
     public function order(): \Illuminate\Database\Eloquent\Relations\HasOne
     {
         return $this->hasOne(Order::class, 'order_number', 'shipment_number');
+    }
+
+    public function review(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(CourierReview::class, 'shipment_id');
     }
 
     public function getPaymentInfoAttribute()
@@ -158,8 +193,17 @@ class Shipment extends Model
             return null;
         }
 
+        $ownerName = trim((string) ($shipment->customer_name ?? ''));
+        if ($ownerName === '' && $shipment->user) {
+            $ownerName = trim((string) $shipment->user->name);
+        }
+        $pickupContactName = trim((string) ($shipment->pickup_contact_name ?? ''));
+        if ($pickupContactName === '') {
+            $pickupContactName = trim((string) ($shipment->sender_name ?? '')) ?: $ownerName;
+        }
+
         $orderData = [
-            'customer_name'       => $shipment->customer_name,
+            'customer_name'       => $ownerName !== '' ? $ownerName : $pickupContactName,
             'customer_phone'      => $shipment->customer_phone,
             'pickup_address'      => $shipment->sender_address,
             'pickup_latitude'     => $shipment->sender_latitude,
@@ -176,6 +220,10 @@ class Shipment extends Model
             'pickup_scheduled_at' => $shipment->pickup_scheduled_at,
             'notes'               => $shipment->notes ?? '-',
         ];
+
+        if (\Illuminate\Support\Facades\Schema::hasColumn('orders', 'pickup_contact_name')) {
+            $orderData['pickup_contact_name'] = $pickupContactName;
+        }
 
         $order = Order::where('order_number', $shipment->shipment_number)->first();
         if ($order) {

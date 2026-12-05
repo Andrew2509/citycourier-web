@@ -32,6 +32,7 @@ class Order extends Model
         'order_number',
         'courier_id',
         'customer_name',
+        'pickup_contact_name',
         'customer_phone',
         'pickup_address',
         'pickup_latitude',
@@ -69,7 +70,7 @@ class Order extends Model
     ];
 
     protected $appends = [
-        'tracking_number', 'sender_name', 'receiver_name', 'sender_phone', 'receiver_phone', 
+        'tracking_number', 'pickup_contact_name', 'sender_name', 'receiver_name', 'sender_phone', 'receiver_phone', 
         'dropoff_address', 'dropoff_latitude', 'dropoff_longitude',
         'pickup_photo_url', 'delivery_photo_url',
         'vehicle_display_name', 'is_pickup_ready', 'is_pickup_overdue',
@@ -239,9 +240,29 @@ class Order extends Model
         return $this->belongsTo(Shipment::class, 'order_number', 'shipment_number');
     }
 
+    public function getPickupContactNameAttribute($value = null)
+    {
+        $raw = trim((string) ($value ?? $this->attributes['pickup_contact_name'] ?? ''));
+        if ($raw !== '') {
+            return $raw;
+        }
+        if ($this->shipment) {
+            $shipContact = trim((string) ($this->shipment->pickup_contact_name ?? ''));
+            if ($shipContact !== '') {
+                return $shipContact;
+            }
+            $shipSender = trim((string) ($this->shipment->sender_name ?? ''));
+            if ($shipSender !== '') {
+                return $shipSender;
+            }
+        }
+
+        return $this->customer_name;
+    }
+
     public function getSenderNameAttribute()
     {
-        return $this->shipment ? $this->shipment->sender_name : $this->customer_name;
+        return $this->pickup_contact_name;
     }
 
     public function getReceiverNameAttribute()
@@ -292,6 +313,16 @@ class Order extends Model
     public function rejections()
     {
         return $this->hasMany(OrderRejection::class)->orderByDesc('rejected_at')->orderByDesc('id');
+    }
+
+    public function earning()
+    {
+        return $this->hasOne(\App\Modules\Earnings\Models\CourierEarning::class, 'order_id');
+    }
+
+    public function review()
+    {
+        return $this->hasOne(CourierReview::class, 'order_id');
     }
 
     public static function generateOrderNumber(): string

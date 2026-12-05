@@ -43,11 +43,24 @@ class OrderController extends Controller
             ], 404);
         }
 
-        $query = Order::with('shipment')->where('courier_id', $courier->id);
+        $relations = ['shipment', 'shipment.logs'];
+        if (\Illuminate\Support\Facades\Schema::hasTable('courier_earnings')) {
+            $relations[] = 'earning.payoutTransaction';
+        }
+        if (\Illuminate\Support\Facades\Schema::hasTable('courier_reviews')) {
+            $relations[] = 'review.customer';
+        }
 
-        // Filter by specific status
-        if ($request->filled('status')) {
-            $query->where('status', $request->status);
+        $query = Order::with($relations)->where('courier_id', $courier->id);
+
+        // Filter by specific status (supports comma-separated statuses)
+        if ($request->filled('status') && strtolower((string) $request->status) !== 'all') {
+            $statuses = array_values(array_filter(array_map('trim', explode(',', (string) $request->status))));
+            if (count($statuses) === 1) {
+                $query->where('status', $statuses[0]);
+            } elseif (count($statuses) > 1) {
+                $query->whereIn('status', $statuses);
+            }
         }
 
         // Filter by schedule category
@@ -80,12 +93,156 @@ class OrderController extends Controller
             }
         }
 
-        $orders = $query->latest()->paginate(25);
+        $perPage = min(50, max(1, (int) $request->integer('per_page', 25)));
+        $orders = $query->latest()->paginate($perPage);
+
+        $orders->setCollection(
+            $orders->getCollection()->map(fn (Order $o) => $this->serializeOrderForCourier($o))
+        );
 
         return response()->json([
             'success' => true,
             'data' => $orders,
         ]);
+    }
+
+    /**
+     * Get single order detail for the authenticated courier (authorized strictly to assigned courier).
+     * GET /api/orders/{order}
+     */
+    public function show(Request $request, Order $order)
+    {
+        $courier = $request->user()?->courier()->first();
+
+        if (!$courier) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Profil kurir tidak ditemukan.',
+            ], 404);
+        }
+
+        if ($order->courier_id !== null && (int) $order->courier_id !== (int) $courier->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Anda tidak memiliki hak akses untuk melihat detail pesanan ini.',
+            ], 403);
+        }
+
+        // Pesanan pending tanpa kurir masih boleh dilihat saat ditawarkan ke kurir aktif
+        if ($order->courier_id === null && $order->status !== 'pending') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Anda tidak memiliki hak akses untuk melihat detail pesanan ini.',
+            ], 403);
+        }
+
+        $relations = ['shipment', 'shipment.logs'];
+        if (\Illuminate\Support\Facades\Schema::hasTable('courier_earnings')) {
+            $relations[] = 'earning.payoutTransaction';
+        }
+        if (\Illuminate\Support\Facades\Schema::hasTable('courier_reviews')) {
+            $relations[] = 'review.customer';
+        }
+        $order->loadMissing($relations);
+
+        return response()->json([
+            'success' => true,
+            'data' => $this->serializeOrderForCourier($order),
+        ]);
+    }
+
+    /**
+     * Serialize order dengan identitas pemilik/kontak pickup, pendapatan aktual,
+     * info transaksi terkait, dan timeline aktual dari shipment_logs.
+     */
+    private function serializeOrderForCourier(Order $order): array
+    {
+        $data = $order->toArray();
+
+        $ownerName = trim((string) ($order->shipment?->customer_name ?? $order->customer_name ?? ''));
+        $pickupContact = trim((string) ($order->pickup_contact_name ?? ''));
+        if ($pickupContact === '') {
+            $pickupContact = $ownerName !== '' ? $ownerName : 'Pengirim';
+        }
+
+        $data['customer_name'] = $ownerName !== '' ? $ownerName : $pickupContact;
+        $data['pickup_contact_name'] = $pickupContact;
+        $data['sender_name'] = $pickupContact;
+
+        // Pendapatan aktual dari courier_earnings jika ada; pesanan dibatalkan selalu 0.
+        $earning = $order->relationLoaded('earning') ? $order->earning : null;
+        if ($earning) {
+            $payout = $earning->relationLoaded('payoutTransaction') ? $earning->payoutTransaction : null;
+            $data['courier_earning'] = (int) $earning->net_amount;
+            $data['gross_amount'] = (int) $earning->gross_amount;
+            $data['commission_amount'] = (int) $earning->commission_amount;
+            $data['commission_rate'] = (float) $earning->commission_rate;
+            $data['earning_status'] = $earning->status;
+            $data['earning_reference'] = $earning->reference;
+            $data['transaction_info'] = [
+                'earning_id' => $earning->id,
+                'reference' => $earning->reference,
+                'gross_amount' => (int) $earning->gross_amount,
+                'commission_amount' => (int) $earning->commission_amount,
+                'net_amount' => (int) $earning->net_amount,
+                'status' => $earning->status,
+                'earned_at' => $earning->earned_at?->toIso8601String(),
+                'available_at' => $earning->available_at?->toIso8601String(),
+                'payout_id' => $payout?->id,
+                'payout_reference' => $payout?->reference,
+                'payout_status' => $payout?->status,
+            ];
+        } elseif ($order->status === 'delivered') {
+            $rate = (float) config('payment_wallet.courier_earnings.default_commission_rate_percent', 10.0);
+            $gross = (int) round((float) $order->price);
+            $commission = (int) round($gross * ($rate / 100.0));
+            $net = max(0, $gross - $commission);
+            $data['courier_earning'] = $net;
+            $data['gross_amount'] = $gross;
+            $data['commission_amount'] = $commission;
+            $data['commission_rate'] = $rate;
+            $data['earning_status'] = 'recorded';
+            $data['transaction_info'] = null;
+        } else {
+            $data['courier_earning'] = 0;
+            $data['gross_amount'] = (int) round((float) $order->price);
+            $data['commission_amount'] = 0;
+            $data['earning_status'] = null;
+            $data['transaction_info'] = null;
+        }
+
+        // Timeline aktual dari shipment_logs (urut kronologis, tanpa fabrikasi)
+        $timeline = [];
+        if ($order->shipment && $order->shipment->relationLoaded('logs')) {
+            $statusLabels = [
+                'pending'    => 'Pesanan Dibuat',
+                'confirmed'  => 'Pesanan Dikonfirmasi',
+                'assigned'   => 'Kurir Menerima Pesanan',
+                'picking_up' => 'Kurir Menuju Lokasi Pickup',
+                'picked_up'  => 'Barang Berhasil Dijemput',
+                'delivering' => 'Barang Dalam Perjalanan',
+                'in_transit' => 'Barang Dalam Perjalanan',
+                'delivered'  => 'Pesanan Selesai',
+                'cancelled'  => 'Pesanan Dibatalkan',
+            ];
+            $timeline = $order->shipment->logs
+                ->sortBy('created_at')
+                ->values()
+                ->map(fn ($log) => [
+                    'status' => $log->status,
+                    'label' => $statusLabels[$log->status] ?? ucfirst((string) $log->status),
+                    'description' => $log->description,
+                    'location' => $log->location,
+                    'timestamp' => $log->created_at?->toIso8601String(),
+                ])
+                ->all();
+        }
+        $data['timeline'] = $timeline;
+
+        $review = $order->relationLoaded('review') ? $order->review : null;
+        $data['review'] = $review ? $review->toApiArray(true) : null;
+
+        return $data;
     }
 
     /**

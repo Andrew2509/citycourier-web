@@ -218,6 +218,34 @@ class CourierWalletV1Controller extends Controller
         ]);
     }
 
+    public function earningsReport(Request $request): JsonResponse
+    {
+        $courier = $this->resolveCourier($request);
+        if (! $courier) {
+            return $this->missingCourierResponse();
+        }
+
+        $validated = $request->validate([
+            'period' => ['nullable', 'string', 'in:today,week,month,custom'],
+            'start_date' => ['nullable', 'date'],
+            'end_date' => ['nullable', 'date'],
+        ]);
+
+        $this->payoutService->syncPendingPayoutsForCourier($courier->id);
+        $report = $this->earningService->getCourierEarningsReport(
+            $courier,
+            $validated['period'] ?? 'month',
+            $validated['start_date'] ?? null,
+            $validated['end_date'] ?? null
+        );
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Laporan pendapatan kurir berhasil dimuat.',
+            'data' => $report,
+        ]);
+    }
+
     public function payouts(Request $request): JsonResponse
     {
         $courier = $this->resolveCourier($request);

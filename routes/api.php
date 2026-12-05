@@ -7,6 +7,7 @@ use App\Http\Controllers\Api\HealthController;
 use App\Http\Controllers\Api\GeocodingController;
 use App\Http\Controllers\Api\OrderController;
 use App\Http\Controllers\Api\PaymentController;
+use App\Http\Controllers\Api\ReviewController;
 use App\Http\Controllers\Api\ShippingController;
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\WalletController;
@@ -100,6 +101,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/orders', [OrderController::class, 'index']);
     Route::get('/orders/available', [OrderController::class, 'available']);
     Route::get('/orders/active', [OrderController::class, 'active']);
+    Route::get('/orders/{order}', [OrderController::class, 'show'])->whereNumber('order');
     Route::match(['patch', 'post'], '/update-status-order', [OrderController::class, 'updateStatus']);
     Route::post('/orders/report-issue', [OrderController::class, 'reportIssue']);
     Route::post('/orders/cancel-assignment', [OrderController::class, 'cancelAssignment']);
@@ -116,6 +118,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/earnings', [App\Http\Controllers\Api\CourierController::class, 'earnings']);
         Route::get('/profile', [App\Http\Controllers\Api\CourierController::class, 'profile']);
         Route::post('/profile', [App\Http\Controllers\Api\CourierController::class, 'updateProfile']);
+        Route::get('/reviews', [ReviewController::class, 'courierReviews']);
     });
 
     Route::get('/withdrawals', [App\Http\Controllers\Api\WithdrawalController::class, 'index']);
@@ -156,6 +159,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/shipments', [App\Http\Controllers\Api\ShipmentController::class, 'index']);
     Route::post('/shipments', [App\Http\Controllers\Api\ShipmentController::class, 'store']);
     Route::post('/shipments/{shipment}/confirm-payment', [App\Http\Controllers\Api\ShipmentController::class, 'confirmPayment']);
+    Route::get('/shipments/{shipment}/review', [ReviewController::class, 'showForShipment']);
+    Route::post('/shipments/{shipment}/review', [ReviewController::class, 'store']);
     Route::get('/shipments/{shipment}', [App\Http\Controllers\Api\ShipmentController::class, 'show']);
 
     Route::get('/addresses', [App\Http\Controllers\Api\SavedAddressController::class, 'index']);
@@ -251,6 +256,7 @@ Route::prefix('v1')->group(function () {
             Route::get('/transactions', [\App\Http\Controllers\Api\V1\CourierWalletV1Controller::class, 'transactions']);
             Route::get('/transactions/{id}', [\App\Http\Controllers\Api\V1\CourierWalletV1Controller::class, 'transactionDetail']);
             Route::get('/earnings', [\App\Http\Controllers\Api\V1\CourierWalletV1Controller::class, 'earnings']);
+            Route::get('/earnings-report', [\App\Http\Controllers\Api\V1\CourierWalletV1Controller::class, 'earningsReport']);
             Route::get('/payouts', [\App\Http\Controllers\Api\V1\CourierWalletV1Controller::class, 'payouts']);
             Route::get('/payouts/{id}', [\App\Http\Controllers\Api\V1\CourierWalletV1Controller::class, 'payoutDetail']);
             Route::get('/notifications', [\App\Http\Controllers\Api\V1\CourierWalletV1Controller::class, 'notifications']);

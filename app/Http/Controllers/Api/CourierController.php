@@ -437,85 +437,60 @@ class CourierController extends Controller
             ], 404);
         }
 
-        // Pendapatan bersih kurir = 90% dari harga order yang selesai diantar.
-        $delivered = \App\Models\Order::where('courier_id', $courier->id)
-            ->where('status', 'delivered');
+        $period = (string) $request->input('period', 'month');
+        $startDate = $request->input('start_date');
+        $endDate = $request->input('end_date');
 
-        $totalEarnings = (clone $delivered)->sum('price') * 0.9;
-        $todayEarnings = (clone $delivered)->whereDate('delivered_at', today())->sum('price') * 0.9;
-        $weekEarnings = (clone $delivered)
-            ->whereBetween('delivered_at', [now()->startOfWeek(), now()->endOfWeek()])
-            ->sum('price') * 0.9;
-        $monthEarnings = (clone $delivered)
-            ->whereBetween('delivered_at', [now()->startOfMonth(), now()->endOfMonth()])
-            ->sum('price') * 0.9;
+        $report = app(\App\Modules\Earnings\Services\CourierEarningService::class)
+            ->getCourierEarningsReport($courier, $period, $startDate, $endDate);
 
-        $todayOrders = (clone $delivered)->whereDate('delivered_at', today())->count();
+        $summary = $report['summary'];
+        $walletData = $report['wallet'];
 
-        // Withdrawals
-        $totalWithdrawals = \App\Models\Withdrawal::where('courier_id', $courier->id)
-            ->where('status', 'completed')
-            ->sum('amount');
-        $pendingWithdrawals = \App\Models\Withdrawal::where('courier_id', $courier->id)
-            ->whereIn('status', ['pending', 'approved'])
-            ->sum('amount');
-
-        // Saldo: gunakan wallet bila sudah punya saldo, jika tidak hitung dari pendapatan - penarikan.
-        $wallet = \App\Models\Wallet::where('courier_id', $courier->id)->first();
-        $computedBalance = $totalEarnings - $totalWithdrawals - $pendingWithdrawals;
-        $balance = ($wallet && (float) $wallet->available_balance > 0)
-            ? (float) $wallet->available_balance
-            : max($computedBalance, 0);
-
-        // Aktivitas terbaru (pendapatan order + penarikan dana), digabung dan diurutkan terbaru dulu.
-        $recentOrders = (clone $delivered)->latest('delivered_at')->limit(50)->get();
-        $recentWithdrawals = \App\Models\Withdrawal::where('courier_id', $courier->id)
-            ->latest('created_at')
-            ->limit(50)
-            ->get();
-
+        // Aktivitas terbaru (pendapatan + penarikan), kompatibel dengan konsumen lama
         $activities = [];
-
-        foreach ($recentOrders as $order) {
+        foreach ($report['earnings_history'] as $e) {
+            $dt = !empty($e['earned_at']) ? \Carbon\Carbon::parse($e['earned_at'])->timezone('Asia/Jakarta') : null;
             $activities[] = [
-                'at' => $order->delivered_at ? $order->delivered_at->format('Y-m-d H:i:s') : null,
+                'at' => $dt ? $dt->format('Y-m-d H:i:s') : null,
                 'type' => 'income',
-                'title' => 'Pengantaran #' . $order->order_number,
-                'amount' => round($order->price * 0.9, 2),
-                'time' => $order->delivered_at ? $order->delivered_at->format('H:i') : '-',
-                'date_label' => $this->dateLabel($order->delivered_at),
-                'status' => 'Pesanan selesai',
+                'title' => 'Pengantaran #' . ($e['order_number'] ?? $e['order_id']),
+                'amount' => (int) $e['net_amount'],
+                'time' => $dt ? $dt->format('H:i') : '-',
+                'date_label' => $this->dateLabel($dt),
+                'status' => $e['status_label'] ?? 'Pesanan selesai',
             ];
         }
-
-        foreach ($recentWithdrawals as $withdrawal) {
+        foreach ($report['withdrawals_history'] as $w) {
+            $dt = !empty($w['created_at']) ? \Carbon\Carbon::parse($w['created_at'])->timezone('Asia/Jakarta') : null;
             $activities[] = [
-                'at' => $withdrawal->created_at->format('Y-m-d H:i:s'),
+                'at' => $dt ? $dt->format('Y-m-d H:i:s') : null,
                 'type' => 'withdrawal',
-                'title' => 'Penarikan Dana',
-                'amount' => -1 * (float) $withdrawal->amount,
-                'time' => $withdrawal->created_at->format('H:i'),
-                'date_label' => $this->dateLabel($withdrawal->created_at),
-                'status' => $this->withdrawalStatusLabel($withdrawal->status),
+                'title' => 'Penarikan Dana (' . ($w['channel'] ?? 'Transfer') . ')',
+                'amount' => -1 * (int) $w['amount'],
+                'time' => $dt ? $dt->format('H:i') : '-',
+                'date_label' => $this->dateLabel($dt),
+                'status' => $w['status_label'] ?? $this->withdrawalStatusLabel($w['status'] ?? ''),
             ];
         }
-
-        usort($activities, function ($a, $b) {
-            return strcmp($b['at'] ?? '', $a['at'] ?? '');
-        });
+        usort($activities, fn ($a, $b) => strcmp($b['at'] ?? '', $a['at'] ?? ''));
 
         return response()->json([
             'success' => true,
             'data' => [
-                'today' => round($todayEarnings),
-                'week' => round($weekEarnings),
-                'month' => round($monthEarnings),
-                'total' => round($totalEarnings),
-                'balance' => round($balance),
-                'pending_balance' => round((float) ($wallet->pending_balance ?? 0)),
-                'today_orders' => $todayOrders,
-                'total_withdrawals' => round($totalWithdrawals),
+                'today' => (int) $summary['today_earnings'],
+                'week' => (int) $summary['week_earnings'],
+                'month' => (int) $summary['month_earnings'],
+                'total' => (int) $summary['total_net_earnings'],
+                'balance' => (int) $walletData['available_balance'],
+                'pending_balance' => (int) $walletData['pending_settlement_balance'],
+                'processing_withdrawal_balance' => (int) $walletData['processing_withdrawal_balance'],
+                'today_orders' => (int) $summary['today_orders_count'],
+                'completed_orders' => (int) $summary['completed_orders_count'],
+                'earning_orders' => (int) $summary['earning_orders_count'],
+                'total_withdrawals' => (int) $walletData['total_withdrawn'],
                 'recent_activity' => array_slice($activities, 0, 20),
+                'report' => $report,
             ],
         ]);
     }
@@ -571,6 +546,20 @@ class CourierController extends Controller
         $totalRoutes = \App\Models\Order::where('courier_id', $courier->id)
             ->count();
 
+        // Hitung rating aktual dari tabel courier_reviews (tidak menggunakan angka statis)
+        $ratingCount = (int) ($courier->rating_count ?? 0);
+        $ratingAvg = $courier->rating_avg !== null ? round((float) $courier->rating_avg, 1) : null;
+        if (Schema::hasTable('courier_reviews')) {
+            $reviewStats = \App\Models\CourierReview::where('courier_id', $courier->id)
+                ->whereBetween('rating', [1, 5])
+                ->selectRaw('COUNT(*) as total_count, AVG(rating) as avg_rating')
+                ->first();
+            $ratingCount = (int) ($reviewStats?->total_count ?? 0);
+            $ratingAvg = $ratingCount > 0 && $reviewStats?->avg_rating !== null
+                ? round((float) $reviewStats->avg_rating, 1)
+                : null;
+        }
+
         // Account age (days + months)
         $createdAt = $courier->created_at;
         $days = $createdAt ? $createdAt->diffInDays(now()) : 0;
@@ -605,8 +594,10 @@ class CourierController extends Controller
                 ],
                 'stats' => [
                     'total_shipments' => $totalShipments,
-                    'total_ratings' => $totalRoutes, // Using total routes as rating count for now
-                    'rating' => '4.8', // Static for now, can add rating system later
+                    'total_ratings' => $ratingCount,
+                    'rating' => $ratingAvg !== null ? number_format($ratingAvg, 1) : null,
+                    'rating_avg' => $ratingAvg,
+                    'rating_count' => $ratingCount,
                     'account_age' => $accountAge,
                     'total_routes' => $totalRoutes,
                 ]

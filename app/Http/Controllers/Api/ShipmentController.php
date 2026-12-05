@@ -35,10 +35,13 @@ class ShipmentController extends Controller
      */
     public function store(Request $request)
     {
+        $authUser = $request->user('sanctum') ?? $request->user();
+
         $validator = Validator::make($request->all(), [
-            'customer_name'       => 'required|string|max:255',
-            'customer_phone'      => 'required|string|max:20',
-            'sender_name'         => 'required|string|max:255',
+            'customer_name'       => ($authUser && trim((string) $authUser->name) !== '') ? 'nullable|string|max:255' : 'required|string|max:255',
+            'customer_phone'      => ($authUser && trim((string) ($authUser->phone ?? '')) !== '') ? 'nullable|string|max:20' : 'nullable|string|max:20',
+            'sender_name'         => 'nullable|string|max:255',
+            'pickup_contact_name' => 'nullable|string|max:255',
             'sender_phone'        => 'required|string|max:20',
             'sender_address'      => 'required|string',
             'receiver_name'       => 'required|string|max:255',
@@ -61,6 +64,29 @@ class ShipmentController extends Controller
             ], 422);
         }
 
+        // Identitas pemilik pesanan selalu mengambil nama akun Customer yang sedang login
+        // (tidak boleh tertimpa oleh nama kontak penjemputan).
+        $authOwnerName = trim((string) ($authUser?->name ?? ''));
+        $ownerName = $authOwnerName !== ''
+            ? $authOwnerName
+            : (trim((string) $request->input('customer_name', '')) ?: trim((string) $request->input('sender_name', '')) ?: 'Pengirim');
+
+        $authOwnerPhone = trim((string) ($authUser?->phone ?? ''));
+        $ownerPhone = $authOwnerPhone !== ''
+            ? $authOwnerPhone
+            : (trim((string) $request->input('customer_phone', '')) ?: trim((string) $request->input('sender_phone', '')));
+
+        // Nama kontak penjemputan bersifat opsional; jika kosong, otomatis memakai nama pemilik akun.
+        $rawPickupContact = trim((string) $request->input('pickup_contact_name', ''));
+        if ($rawPickupContact !== '') {
+            $pickupContactName = $rawPickupContact;
+        } elseif ($request->exists('pickup_contact_name')) {
+            $pickupContactName = $ownerName;
+        } else {
+            $legacySender = trim((string) $request->input('sender_name', ''));
+            $pickupContactName = $legacySender !== '' ? $legacySender : $ownerName;
+        }
+
         $paymentMethod = $request->payment_method;
 
         // COD/TUNAI: status langsung confirmed (bayar nanti)
@@ -72,11 +98,11 @@ class ShipmentController extends Controller
             $pickupScheduledAt = \Carbon\Carbon::parse($request->pickup_scheduled_at, 'Asia/Jakarta')->timezone('Asia/Jakarta');
         }
 
-        $shipment = Shipment::create([
-            'user_id'             => $request->user('sanctum')?->id ?? $request->user()?->id,
-            'customer_name'       => $request->customer_name,
-            'customer_phone'      => $request->customer_phone,
-            'sender_name'         => $request->sender_name,
+        $shipmentPayload = [
+            'user_id'             => $authUser?->id,
+            'customer_name'       => $ownerName,
+            'customer_phone'      => $ownerPhone,
+            'sender_name'         => $pickupContactName,
             'sender_phone'        => $request->sender_phone,
             'sender_address'      => $request->sender_address,
             'sender_latitude'     => $request->sender_latitude,
@@ -112,7 +138,13 @@ class ShipmentController extends Controller
             'notes'               => $request->notes,
             'payment_method'      => $paymentMethod,
             'status'              => $initialStatus,
-        ]);
+        ];
+
+        if (\Illuminate\Support\Facades\Schema::hasColumn('shipments', 'pickup_contact_name')) {
+            $shipmentPayload['pickup_contact_name'] = $pickupContactName;
+        }
+
+        $shipment = Shipment::create($shipmentPayload);
 
         // Riwayat pelacakan
         $paymentDescs = [
@@ -150,26 +182,125 @@ class ShipmentController extends Controller
      */
     public function index(Request $request)
     {
-        $query = Shipment::latest();
+        $user = $request->user('sanctum') ?? $request->user();
+        if (!$user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Unauthorized',
+            ], 401);
+        }
 
-        if ($request->user()) {
-            $query->where(function ($q) use ($request) {
-                $q->where('user_id', $request->user()->id)
-                  ->orWhere('customer_phone', $request->user()->phone);
+        $relations = ['user', 'order.courier.user'];
+        $hasReviewsTable = \Illuminate\Support\Facades\Schema::hasTable('courier_reviews');
+        if ($hasReviewsTable) {
+            $relations[] = 'review';
+            $relations[] = 'order.review';
+        }
+
+        $query = Shipment::with($relations)->latest();
+
+        $query->where(function ($q) use ($user) {
+            $q->where('user_id', $user->id);
+            $userPhone = trim((string) ($user->phone ?? ''));
+            if ($userPhone !== '') {
+                $q->orWhere(function ($legacy) use ($userPhone) {
+                    $legacy->whereNull('user_id')
+                        ->where('customer_phone', $userPhone);
+                });
+            }
+        });
+
+        if ($request->filled('status') && strtolower((string) $request->status) !== 'all') {
+            $statuses = array_values(array_filter(array_map('trim', explode(',', (string) $request->status))));
+            if ($statuses !== []) {
+                $query->whereIn('status', $statuses);
+            }
+        }
+
+        if ($request->filled('search')) {
+            $term = '%' . trim((string) $request->search) . '%';
+            $query->where(function ($sq) use ($term) {
+                $sq->where('tracking_number', 'like', $term)
+                    ->orWhere('shipment_number', 'like', $term)
+                    ->orWhere('receiver_name', 'like', $term)
+                    ->orWhere('sender_name', 'like', $term);
+                if (\Illuminate\Support\Facades\Schema::hasColumn('shipments', 'pickup_contact_name')) {
+                    $sq->orWhere('pickup_contact_name', 'like', $term);
+                }
             });
         }
 
-        if ($request->has('status') && $request->status) {
-            $statuses = explode(',', $request->status);
-            $query->whereIn('status', $statuses);
-        }
+        $perPage = min(50, max(1, (int) $request->integer('per_page', 15)));
+        $shipments = $query->paginate($perPage);
 
-        $shipments = $query->paginate(15);
+        $shipments->setCollection(
+            $shipments->getCollection()->map(fn (Shipment $s) => $this->serializeShipmentForCustomer($s, $hasReviewsTable))
+        );
 
         return response()->json([
             'success' => true,
             'data'    => $shipments,
         ]);
+    }
+
+    /**
+     * Format satu shipment secara konsisten untuk halaman riwayat & detail Customer.
+     */
+    private function serializeShipmentForCustomer(Shipment $shipment, bool $hasReviewsTable): array
+    {
+        $data = $shipment->toArray();
+        $order = $shipment->relationLoaded('order') ? $shipment->order : null;
+        $courier = $order?->courier;
+
+        $data['order_owner_name'] = $shipment->order_owner_name;
+        $data['pickup_contact_name'] = $shipment->pickup_contact_name;
+        $data['order_id'] = $order?->id;
+        $data['picked_up_at'] = $order?->picked_up_at?->toIso8601String();
+        $data['delivered_at'] = $order?->delivered_at?->toIso8601String();
+
+        if ($courier) {
+            $cName = $courier->user?->name ?? $courier->name ?? 'Kurir';
+            $cPhone = $courier->phone ?? $courier->user?->phone;
+            $cPhoto = $courier->photo
+                ? (str_starts_with($courier->photo, 'http') ? $courier->photo : url('storage/' . $courier->photo))
+                : null;
+            $data['courier_id'] = $courier->id;
+            $data['courier_name'] = $cName;
+            $data['courier_phone'] = $cPhone;
+            $data['courier_photo'] = $cPhoto;
+            $data['courier_rating_avg'] = $courier->rating_avg !== null ? (float) $courier->rating_avg : null;
+            $data['courier_rating_count'] = (int) ($courier->rating_count ?? 0);
+            $data['courier'] = [
+                'id'           => $courier->id,
+                'name'         => $cName,
+                'phone'        => $cPhone,
+                'photo'        => $cPhoto,
+                'rating_avg'   => $courier->rating_avg !== null ? (float) $courier->rating_avg : null,
+                'rating_count' => (int) ($courier->rating_count ?? 0),
+            ];
+        } elseif (!empty($data['courier_name']) && in_array(strtolower((string) $data['courier_name']), ['motor', 'mobil'], true)) {
+            // Belum ada kurir manusia yang ditugaskan (field courier_name lama menyimpan jenis kendaraan)
+            $data['assigned_courier_name'] = null;
+        }
+
+        $review = null;
+        if ($hasReviewsTable) {
+            $review = $shipment->relationLoaded('review') ? $shipment->review : null;
+            if (!$review && $order && $order->relationLoaded('review')) {
+                $review = $order->review;
+            }
+        }
+
+        $isDelivered = strtolower((string) $shipment->status) === 'delivered'
+            || ($order && strtolower((string) $order->status) === 'delivered');
+
+        $data['has_review'] = $review !== null;
+        $data['can_review'] = $isDelivered && $courier !== null && $review === null;
+        $data['review'] = $review ? $review->toApiArray(false) : null;
+
+        unset($data['order'], $data['user']);
+
+        return $data;
     }
 
     /**
@@ -179,7 +310,7 @@ class ShipmentController extends Controller
     public function show(Request $request, Shipment $shipment)
     {
         $user = $request->user('sanctum') ?? $request->user();
-        $order = \App\Models\Order::where('order_number', $shipment->shipment_number)->first();
+        $order = \App\Models\Order::with('courier.user')->where('order_number', $shipment->shipment_number)->first();
 
         if (!$shipment->isContactAccessibleBy($user, $order)) {
             return response()->json([
@@ -188,7 +319,19 @@ class ShipmentController extends Controller
             ], 403);
         }
 
-        $data = $shipment->toArray();
+        $hasReviewsTable = \Illuminate\Support\Facades\Schema::hasTable('courier_reviews');
+        $shipment->loadMissing('user');
+        if ($order) {
+            $shipment->setRelation('order', $order);
+        }
+        if ($hasReviewsTable) {
+            $shipment->loadMissing('review');
+            if ($order) {
+                $order->loadMissing('review');
+            }
+        }
+
+        $data = $this->serializeShipmentForCustomer($shipment, $hasReviewsTable);
         $courierId = $order?->courier_id;
         if (!$courierId) {
             $lastLog = $shipment->logs()->whereNotNull('courier_id')->latest()->first();
@@ -197,7 +340,7 @@ class ShipmentController extends Controller
             }
         }
 
-        if ($courierId) {
+        if ($courierId && empty($data['courier'])) {
             $courier = \App\Models\Courier::with('user')->find($courierId);
             if ($courier) {
                 $cName = $courier->user->name ?? $courier->name ?? 'Kurir';
@@ -205,17 +348,21 @@ class ShipmentController extends Controller
                 $cPhoto = $courier->photo
                     ? (str_starts_with($courier->photo, 'http') ? $courier->photo : url('storage/' . $courier->photo))
                     : null;
+                $data['courier_id'] = $courier->id;
                 $data['courier_name'] = $cName;
                 $data['courier_phone'] = $cPhone;
                 $data['courier_photo'] = $cPhoto;
                 $data['courier'] = [
-                    'id' => $courier->id,
-                    'name' => $cName,
-                    'phone' => $cPhone,
-                    'photo' => $cPhoto,
+                    'id'           => $courier->id,
+                    'name'         => $cName,
+                    'phone'        => $cPhone,
+                    'photo'        => $cPhoto,
+                    'rating_avg'   => $courier->rating_avg !== null ? (float) $courier->rating_avg : null,
+                    'rating_count' => (int) ($courier->rating_count ?? 0),
                 ];
             }
         }
+
         $data['contacts_authorized'] = true;
 
         return response()->json([
@@ -386,8 +533,14 @@ class ShipmentController extends Controller
         }
 
         $query = Shipment::where(function ($q) use ($user) {
-            $q->where('user_id', $user->id)
-              ->orWhere('customer_phone', $user->phone);
+            $q->where('user_id', $user->id);
+            $userPhone = trim((string) ($user->phone ?? ''));
+            if ($userPhone !== '') {
+                $q->orWhere(function ($legacy) use ($userPhone) {
+                    $legacy->whereNull('user_id')
+                        ->where('customer_phone', $userPhone);
+                });
+            }
         });
 
         $stats = [

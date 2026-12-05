@@ -179,4 +179,12 @@ class Courier extends Model
     {
         return $this->hasMany(CourierLocation::class);
     }
+
+    /**
+     * Get reviews received by this courier.
+     */
+    public function reviews()
+    {
+        return $this->hasMany(CourierReview::class, 'courier_id');
+    }
 }
