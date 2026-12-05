@@ -493,6 +493,10 @@ class ShipmentController extends Controller
         }
         $data['contacts_authorized'] = $authorized;
 
+        $normalizedTimeline = $this->trackingService->buildNormalizedTimeline($shipment, $order, $authorized, 'customer');
+        $data['timeline'] = $normalizedTimeline;
+        $data['logs'] = $normalizedTimeline;
+
         return response()->json([
             'success' => true,
             'data'    => $data,

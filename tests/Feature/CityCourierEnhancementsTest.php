@@ -217,6 +217,33 @@ class CityCourierEnhancementsTest extends TestCase
             $table->timestamps();
         });
 
+        Schema::create('courier_locations', function ($table) {
+            $table->id();
+            $table->foreignId('courier_id');
+            $table->foreignId('shipment_id')->nullable();
+            $table->decimal('latitude', 10, 8);
+            $table->decimal('longitude', 11, 8);
+            $table->decimal('accuracy', 8, 2)->nullable();
+            $table->decimal('speed_kmh', 8, 2)->nullable();
+            $table->unsignedTinyInteger('battery_percent')->nullable();
+            $table->timestamp('recorded_at')->nullable();
+            $table->timestamps();
+        });
+
+        Schema::create('roles', function ($table) {
+            $table->id();
+            $table->string('name');
+            $table->string('guard_name')->default('web');
+            $table->timestamps();
+        });
+
+        Schema::create('model_has_roles', function ($table) {
+            $table->unsignedBigInteger('role_id');
+            $table->string('model_type');
+            $table->unsignedBigInteger('model_id');
+            $table->primary(['role_id', 'model_id', 'model_type']);
+        });
+
         Schema::create('wallets', function ($table) {
             $table->id();
             $table->foreignId('user_id')->nullable();
@@ -818,5 +845,102 @@ class CityCourierEnhancementsTest extends TestCase
         $otherReviews = $this->getJson('/api/courier/reviews')->assertOk();
         $otherReviews->assertJsonPath('data.rating_count', 0);
         $otherReviews->assertJsonPath('data.rating_avg', null);
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // E. PENGUJIAN TIMELINE STATUS, DEDUPLIKASI & KONSISTENSI CUSTOMER-COURIER
+    // ════════════════════════════════════════════════════════════════
+
+    public function test_timeline_deduplicates_repeated_delivering_and_assigns_accurate_states(): void
+    {
+        $customer = $this->makeCustomer('Andi Timeline');
+        $courier = $this->makeCourier('Kurir Bima');
+
+        Sanctum::actingAs($customer);
+        $created = $this->postJson('/api/shipments', $this->baseShipmentPayload())->assertCreated();
+        $shipment = Shipment::findOrFail($created->json('data.id'));
+        $order = Order::where('order_number', $shipment->shipment_number)->firstOrFail();
+
+        // Kurir menerima & menjalankan alur hingga delivering
+        Sanctum::actingAs($courier->user);
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status' => 'assigned',
+        ])->assertOk();
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status' => 'picking_up',
+        ])->assertOk();
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status' => 'picked_up',
+        ])->assertOk();
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status' => 'delivering',
+            'latitude' => -7.2800,
+            'longitude' => 112.7400,
+        ])->assertOk();
+
+        $firstDeliveringAt = $order->fresh()->delivering_at;
+
+        // Simulasi panggilan ulang status 'delivering' (retry / refresh)
+        $this->patchJson('/api/update-status-order', [
+            'order_id' => $order->id,
+            'status' => 'delivering',
+            'latitude' => -7.2810,
+            'longitude' => 112.7410,
+        ])->assertOk();
+
+        // Timestamp delivering_at awal tetap terjaga
+        $this->assertEquals($firstDeliveringAt, $order->fresh()->delivering_at);
+
+        // Simulasi data legacy di DB yang sempat menyimpan log 'delivering' duplikat 2x
+        ShipmentLog::create([
+            'shipment_id' => $shipment->id,
+            'courier_id' => $courier->id,
+            'status' => 'delivering',
+            'location' => 'Segera Sampai',
+            'description' => 'Kurir hampir sampai di lokasi penerima.',
+        ]);
+
+        // Pembaruan GPS tidak boleh menghasilkan event status baru
+        $logsBeforeGps = ShipmentLog::where('shipment_id', $shipment->id)->count();
+        $this->putJson('/api/courier/location', [
+            'shipment_id' => $shipment->id,
+            'latitude' => -7.2820,
+            'longitude' => 112.7420,
+        ])->assertOk();
+        $this->assertSame($logsBeforeGps, ShipmentLog::where('shipment_id', $shipment->id)->count());
+
+        // Cek endpoint Customer tracking: hanya 1 event 'delivering', status sebelumnya 'completed', terakhir 'active'
+        Sanctum::actingAs($customer);
+        $customerTracking = $this->getJson('/api/shipments/'.$shipment->tracking_number.'/tracking')->assertOk();
+        $customerTimeline = $customerTracking->json('data.timeline');
+        $deliveringEvents = array_values(array_filter($customerTimeline, fn ($e) => $e['status'] === 'delivering'));
+        $this->assertCount(1, $deliveringEvents);
+        $this->assertSame('active', $deliveringEvents[0]['timeline_state']);
+        $this->assertSame('completed', $customerTimeline[0]['timeline_state']);
+
+        // Cek endpoint Courier detail: sama-sama terdeduplikasi & memakai label berorientasi kurir
+        Sanctum::actingAs($courier->user);
+        $courierDetail = $this->getJson('/api/orders/'.$order->id)->assertOk();
+        $courierTimeline = $courierDetail->json('data.timeline');
+        $courierDeliveringEvents = array_values(array_filter($courierTimeline, fn ($e) => $e['status'] === 'delivering'));
+        $this->assertCount(1, $courierDeliveringEvents);
+        $this->assertSame('active', $courierDeliveringEvents[0]['timeline_state']);
+        $this->assertSame('Dalam Perjalanan ke Penerima', $courierDeliveringEvents[0]['label']);
+
+        // Setelah pesanan selesai (delivered), seluruh tahapan menjadi 'completed'
+        $order->update(['status' => 'delivered', 'delivered_at' => now()]);
+        $shipment->update(['status' => 'delivered']);
+        app(\App\Services\TrackingService::class)->createStatusHistory($shipment, 'delivered', $courier->id);
+
+        Sanctum::actingAs($customer);
+        $completedTracking = $this->getJson('/api/shipments/'.$shipment->tracking_number.'/tracking')->assertOk();
+        $completedTimeline = $completedTracking->json('data.timeline');
+        foreach ($completedTimeline as $step) {
+            $this->assertSame('completed', $step['timeline_state']);
+        }
     }
 }

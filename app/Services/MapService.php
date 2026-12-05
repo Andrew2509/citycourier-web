@@ -333,60 +333,48 @@ class MapService
      */
     private function nominatimSearch($keyword, $proximity = null)
     {
-        $params = [
-            'q' => $keyword,
-            'format' => 'jsonv2',
-            'limit' => 10,
-            'addressdetails' => 1,
-            'countrycodes' => 'id',
-        ];
-
+        $lat = null;
+        $lng = null;
         if ($proximity) {
             $parts = array_map('trim', explode(',', (string) $proximity));
-            if (count($parts) === 2) {
-                $params['lon'] = $parts[0];
-                $params['lat'] = $parts[1];
+            if (count($parts) === 2 && is_numeric($parts[0]) && is_numeric($parts[1])) {
+                $lng = (float) $parts[0];
+                $lat = (float) $parts[1];
             }
         }
 
-        // Nominatim mewajibkan User-Agent yang jelas (kebijakan penggunaan).
-        $response = Http::withHeaders([
-            'User-Agent' => 'CityCourierApp/1.0 (https://www.neonflux.my.id)',
-        ])->get('https://nominatim.openstreetmap.org/search', $params);
+        /** @var \App\Services\Geocoding\GeocodingGatewayService $gateway */
+        $gateway = app(\App\Services\Geocoding\GeocodingGatewayService::class);
+        $result = $gateway->search((string) $keyword, $lat, $lng, 10, true);
 
-        if ($response->successful()) {
-            $items = $response->json();
-            if (!is_array($items)) {
-                $items = [];
-            }
+        if (!empty($result['network_error'])) {
             return [
-                'success' => true,
-                'data' => [
-                    'features' => array_map([$this, 'nominatimToFeature'], $items),
-                ],
+                'success' => false,
+                'message' => 'Layanan pencarian lokasi tidak dapat dijangkau.',
+                'error' => 'PROVIDER_UNREACHABLE',
             ];
         }
 
-        Log::error('MapService Nominatim Search Error: ' . $response->body());
         return [
-            'success' => false,
-            'message' => 'Gagal mencari lokasi pada OpenStreetMap.',
-            'error' => $response->json(),
+            'success' => true,
+            'data' => [
+                'features' => array_map([$this, 'geocodedToFeature'], $result['data'] ?? []),
+            ],
         ];
     }
 
-    private function nominatimToFeature($item)
+    private function geocodedToFeature(array $item): array
     {
-        $lat = (float) ($item['lat'] ?? 0);
-        $lon = (float) ($item['lon'] ?? 0);
-        $placeName = $item['display_name'] ?? $item['name'] ?? '';
-        $name = $item['name'] ?? '';
+        $lat = (float) ($item['latitude'] ?? 0);
+        $lon = (float) ($item['longitude'] ?? 0);
+        $placeName = (string) ($item['formatted_address'] ?? '');
+        $text = (string) ($item['street_name'] ?? $item['poi_name'] ?? $placeName);
 
         return [
             'id' => $item['place_id'] ?? null,
-            'place_type' => ['place'],
+            'place_type' => [$item['has_street_name'] ? 'address' : 'place'],
             'place_name' => $placeName,
-            'text' => $name !== '' ? $name : $placeName,
+            'text' => $text !== '' ? $text : $placeName,
             'center' => [$lon, $lat],
             'geometry' => [
                 'type' => 'Point',
@@ -395,10 +383,28 @@ class MapService
             'properties' => [
                 'lat' => $lat,
                 'lon' => $lon,
-                'type' => $item['type'] ?? $item['class'] ?? null,
+                'type' => $item['category'] ?? null,
                 'display_name' => $placeName,
+                'street_name' => $item['street_name'] ?? null,
+                'house_number' => $item['house_number'] ?? null,
+                'village' => $item['village'] ?? null,
+                'district' => $item['district'] ?? null,
+                'city' => $item['city'] ?? null,
+                'province' => $item['province'] ?? null,
+                'postal_code' => $item['postal_code'] ?? null,
+                'location_source' => $item['location_source'] ?? 'provider',
             ],
-            'address' => $item['address'] ?? null,
+            'address' => [
+                'road' => $item['street_name'] ?? null,
+                'house_number' => $item['house_number'] ?? null,
+                'neighbourhood' => $item['neighbourhood'] ?? null,
+                'village' => $item['village'] ?? null,
+                'district' => $item['district'] ?? null,
+                'city' => $item['city'] ?? null,
+                'state' => $item['province'] ?? null,
+                'postcode' => $item['postal_code'] ?? null,
+                'country' => $item['country'] ?? 'Indonesia',
+            ],
         ];
     }
 

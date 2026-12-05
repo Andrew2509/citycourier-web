@@ -213,4 +213,12 @@ class User extends Authenticatable
     {
         return $this->hasMany(AccountSecurityLog::class);
     }
+
+    /**
+     * Daftar alamat tersimpan milik pengguna.
+     */
+    public function savedAddresses()
+    {
+        return $this->hasMany(SavedAddress::class);
+    }
 }

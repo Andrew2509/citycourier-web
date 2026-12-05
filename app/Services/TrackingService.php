@@ -11,16 +11,32 @@ use Illuminate\Support\Facades\DB;
 class TrackingService
 {
     /**
-     * Status labels untuk riwayat pelacakan
+     * Status labels untuk riwayat pelacakan (Customer)
      */
     private array $statusLabels = [
         'pending'         => 'Pesanan Dibuat',
         'confirmed'       => 'Pesanan Dikonfirmasi',
         'assigned'        => 'Kurir Ditugaskan',
-        'picking_up'      => 'Kurir Sedang Menjemput',
-        'picked_up'       => 'Paket Dalam Perjalanan ke Penerima',
-        'delivering'      => 'Segera Tiba',
+        'picking_up'      => 'Kurir Menuju Lokasi Pickup',
+        'picked_up'       => 'Paket Telah Dijemput',
+        'delivering'      => 'Paket Dalam Perjalanan',
+        'in_transit'      => 'Paket Dalam Perjalanan',
         'delivered'       => 'Paket Telah Diterima',
+        'cancelled'       => 'Pesanan Dibatalkan',
+    ];
+
+    /**
+     * Status labels khusus peran Courier (berorientasi aktivitas kurir)
+     */
+    private array $courierStatusLabels = [
+        'pending'         => 'Pesanan Dibuat',
+        'confirmed'       => 'Pesanan Dikonfirmasi',
+        'assigned'        => 'Pesanan Diterima',
+        'picking_up'      => 'Menuju Lokasi Pickup',
+        'picked_up'       => 'Paket Berhasil Dijemput',
+        'delivering'      => 'Dalam Perjalanan ke Penerima',
+        'in_transit'      => 'Dalam Perjalanan ke Penerima',
+        'delivered'       => 'Pengiriman Selesai',
         'cancelled'       => 'Pesanan Dibatalkan',
     ];
 
@@ -28,18 +44,60 @@ class TrackingService
      * Deskripsi otomatis untuk setiap status
      */
     private array $statusDescriptions = [
-        'pending'         => 'Pesanan baru dibuat dan menunggu pembayaran.',
-        'confirmed'       => 'Pembayaran telah dikonfirmasi.',
-        'assigned'        => 'Kurir telah ditugaskan. Langsung menjemput paket di lokasi pengirim.',
-        'picking_up'      => 'Kurir sedang dalam perjalanan menjemput paket.',
-        'picked_up'       => 'Paket telah dijemput dan sedang dalam perjalanan ke lokasi penerima.',
-        'delivering'      => 'Kurir hampir sampai di lokasi penerima.',
-        'delivered'       => 'Paket telah berhasil diterima oleh penerima.',
+        'pending'         => 'Pesanan baru dibuat dan menunggu konfirmasi.',
+        'confirmed'       => 'Pembayaran telah dikonfirmasi dan menunggu penugasan kurir.',
+        'assigned'        => 'Kurir telah ditugaskan untuk menjemput paket di lokasi pengirim.',
+        'picking_up'      => 'Kurir sedang menuju lokasi penjemputan paket.',
+        'picked_up'       => 'Paket telah berhasil dijemput oleh kurir.',
+        'delivering'      => 'Paket sedang dalam perjalanan menuju alamat penerima.',
+        'in_transit'      => 'Paket sedang dalam perjalanan menuju alamat penerima.',
+        'delivered'       => 'Paket telah berhasil diserahkan dan diterima oleh penerima.',
         'cancelled'       => 'Pengiriman dibatalkan.',
     ];
 
     /**
+     * Normalisasi kode status agar konsisten antara Shipment, Order, dan Log.
+     */
+    public function normalizeStatus(?string $status): string
+    {
+        $normalized = strtolower(trim((string) $status));
+
+        return match ($normalized) {
+            'in_transit', 'on_delivery', 'arriving' => 'delivering',
+            'received', 'completed' => 'delivered',
+            default => $normalized,
+        };
+    }
+
+    /**
+     * Cek apakah deskripsi merupakan catatan kejadian khusus (mis. laporan kendala / pembatalan)
+     * yang tidak boleh di-collapse sebagai duplikasi status biasa.
+     */
+    private function isDistinctCustomEventDescription(?string $description): bool
+    {
+        $text = strtolower(trim((string) $description));
+        if ($text === '') {
+            return false;
+        }
+
+        foreach ([
+            'laporan kendala',
+            'permintaan pembatalan',
+            'penugasan dilepas',
+            'alasan:',
+            'prioritas tinggi',
+        ] as $keyword) {
+            if (str_contains($text, $keyword)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Buat riwayat pelacakan otomatis saat status berubah.
+     * Mencegah duplikasi event beruntun untuk status yang sama tanpa menghapus riwayat valid.
      * Dipanggil dari OrderController::updateStatus atau ShipmentController.
      */
     public function createStatusHistory(
@@ -51,12 +109,23 @@ class TrackingService
         ?float $accuracy = null,
         ?string $customDescription = null
     ): ShipmentLog {
-        $description = $customDescription ?? ($this->statusDescriptions[$newStatus] ?? "Status: {$newStatus}");
+        $normalizedNew = $this->normalizeStatus($newStatus);
+        $description = $customDescription ?? ($this->statusDescriptions[$normalizedNew] ?? "Status: {$normalizedNew}");
+
+        $latestLog = $shipment->logs()->latest('id')->first();
+        if ($latestLog !== null && $this->normalizeStatus($latestLog->status) === $normalizedNew) {
+            $sameDescription = trim((string) $latestLog->description) === trim($description);
+            $isDistinctEvent = $this->isDistinctCustomEventDescription($customDescription);
+
+            if ($sameDescription || !$isDistinctEvent) {
+                return $latestLog;
+            }
+        }
 
         $log = $shipment->logs()->create([
             'courier_id'  => $courierId,
-            'status'      => $newStatus,
-            'location'    => $this->getStatusLocation($newStatus),
+            'status'      => $normalizedNew !== '' ? $normalizedNew : $newStatus,
+            'location'    => $this->getStatusLocation($normalizedNew),
             'description' => $description,
             'latitude'    => $latitude,
             'longitude'   => $longitude,
@@ -64,6 +133,147 @@ class TrackingService
         ]);
 
         return $log;
+    }
+
+    /**
+     * Bangun daftar timeline terdeduplikasi dan ternormalisasi beserta status visual
+     * (`completed`, `active`, `cancelled`) dari data aktual shipment_logs.
+     * Tidak menghapus data riwayat lama di database.
+     */
+    public function buildNormalizedTimeline(
+        Shipment $shipment,
+        ?\App\Models\Order $pairedOrder = null,
+        bool $contactsAuthorized = false,
+        string $audience = 'customer'
+    ): array {
+        $rawLogs = $shipment->relationLoaded('logs')
+            ? $shipment->logs
+            : $shipment->logs()->with('courier')->orderBy('created_at', 'asc')->orderBy('id', 'asc')->get();
+
+        $sortedLogs = $rawLogs->sort(function ($a, $b) {
+            $tA = $a->created_at?->getTimestamp() ?? 0;
+            $tB = $b->created_at?->getTimestamp() ?? 0;
+            if ($tA !== $tB) {
+                return $tA <=> $tB;
+            }
+            return ($a->id ?? 0) <=> ($b->id ?? 0);
+        })->values();
+
+        $labelMap = $audience === 'courier' ? $this->courierStatusLabels : $this->statusLabels;
+
+        // Deduplikasi aman pada level pembacaan untuk log beruntun dengan status sama
+        // tanpa menghapus record lama yang valid atau kejadian khusus (laporan kendala, dll).
+        $dedupedEntries = [];
+        foreach ($sortedLogs as $log) {
+            $rawStatus = strtolower(trim((string) $log->status));
+            $normStatus = $this->normalizeStatus($rawStatus);
+            $desc = trim((string) ($log->description ?? ''));
+            if ($desc === '') {
+                $desc = $this->statusDescriptions[$normStatus] ?? "Pembaruan status: {$normStatus}";
+            }
+
+            $entry = [
+                'id'                => $log->id,
+                'status'            => $normStatus !== '' ? $normStatus : $rawStatus,
+                'raw_status'        => $rawStatus,
+                'label'             => $labelMap[$normStatus] ?? $labelMap[$rawStatus] ?? ucfirst($rawStatus),
+                'description'       => $desc,
+                'location'          => $log->location,
+                'latitude'          => $log->latitude,
+                'longitude'         => $log->longitude,
+                'timestamp'         => $log->created_at?->toIso8601String(),
+                'created_at'        => $log->created_at?->toIso8601String(),
+                'is_distinct_event' => $this->isDistinctCustomEventDescription($desc),
+            ];
+
+            $photoPath = null;
+            $photoType = null;
+            $photoTakenAt = null;
+
+            if ($pairedOrder && $normStatus === 'picked_up') {
+                $photoPath = $pairedOrder->pickup_photo;
+                $photoType = 'pickup_proof';
+                $photoTakenAt = $pairedOrder->picked_up_at;
+            } elseif ($pairedOrder && $normStatus === 'delivered') {
+                $photoPath = $pairedOrder->delivery_photo;
+                $photoType = 'delivery_proof';
+                $photoTakenAt = $pairedOrder->delivered_at;
+            }
+
+            if ($contactsAuthorized && !empty($photoPath)) {
+                $entry['photo_url'] = str_starts_with($photoPath, 'http')
+                    ? $photoPath
+                    : url('storage/' . ltrim($photoPath, '/'));
+                $entry['photo_type'] = $photoType;
+                $entry['photo_taken_at'] = $photoTakenAt?->toIso8601String();
+            }
+
+            $count = count($dedupedEntries);
+            if ($count > 0) {
+                $prev = $dedupedEntries[$count - 1];
+                $sameStatus = $prev['status'] === $entry['status'];
+                $sameDesc = strtolower($prev['description']) === strtolower($entry['description']);
+                $bothGeneric = !$prev['is_distinct_event'] && !$entry['is_distinct_event'];
+
+                if ($sameStatus && ($sameDesc || $bothGeneric)) {
+                    // Pertahankan timestamp pertama saat tahapan dimulai, namun lengkapi foto/koordinat jika baru ada
+                    if (empty($dedupedEntries[$count - 1]['photo_url']) && !empty($entry['photo_url'])) {
+                        $dedupedEntries[$count - 1]['photo_url'] = $entry['photo_url'];
+                        $dedupedEntries[$count - 1]['photo_type'] = $entry['photo_type'] ?? null;
+                        $dedupedEntries[$count - 1]['photo_taken_at'] = $entry['photo_taken_at'] ?? null;
+                    }
+                    continue;
+                }
+            }
+
+            $dedupedEntries[] = $entry;
+        }
+
+        // Tentukan timeline_state aktual (completed | active | cancelled) berdasarkan status backend saat ini
+        $currentShipmentStatus = $this->normalizeStatus($shipment->status);
+        $total = count($dedupedEntries);
+        $activeIndex = -1;
+
+        if ($total > 0 && !in_array($currentShipmentStatus, ['delivered', 'cancelled'], true)) {
+            for ($i = $total - 1; $i >= 0; $i--) {
+                if ($dedupedEntries[$i]['status'] === $currentShipmentStatus) {
+                    $activeIndex = $i;
+                    break;
+                }
+            }
+            if ($activeIndex === -1) {
+                $activeIndex = $total - 1;
+            }
+        }
+
+        $result = [];
+        foreach ($dedupedEntries as $idx => $entry) {
+            unset($entry['is_distinct_event']);
+
+            if ($entry['status'] === 'cancelled' || $entry['status'] === 'failed') {
+                $entry['timeline_state'] = 'cancelled';
+                $entry['is_current'] = ($idx === $total - 1);
+            } elseif ($currentShipmentStatus === 'delivered') {
+                $entry['timeline_state'] = 'completed';
+                $entry['is_current'] = ($idx === $total - 1);
+            } elseif ($currentShipmentStatus === 'cancelled') {
+                $entry['timeline_state'] = 'completed';
+                $entry['is_current'] = false;
+            } elseif ($idx === $activeIndex) {
+                $entry['timeline_state'] = 'active';
+                $entry['is_current'] = true;
+            } elseif ($idx < $activeIndex || $activeIndex === -1) {
+                $entry['timeline_state'] = 'completed';
+                $entry['is_current'] = false;
+            } else {
+                $entry['timeline_state'] = 'completed';
+                $entry['is_current'] = false;
+            }
+
+            $result[] = $entry;
+        }
+
+        return $result;
     }
 
     /**
@@ -170,46 +380,8 @@ class TrackingService
         $pairedOrder = \App\Models\Order::where('order_number', $shipment->shipment_number)->first();
         $contactsAuthorized = $shipment->isContactAccessibleBy($viewer, $pairedOrder);
 
-        // Ambil timeline dari shipment_logs
-        $logs = $shipment->logs()
-            ->with('courier')
-            ->orderBy('created_at', 'asc')
-            ->get()
-            ->map(function ($log) use ($pairedOrder, $contactsAuthorized) {
-                $entry = [
-                    'status'      => $log->status,
-                    'label'       => $this->statusLabels[$log->status] ?? $log->status,
-                    'description' => $log->description,
-                    'location'    => $log->location,
-                    'latitude'    => $log->latitude,
-                    'longitude'   => $log->longitude,
-                    'timestamp'   => $log->created_at->toIso8601String(),
-                ];
-
-                $photoPath = null;
-                $photoType = null;
-                $photoTakenAt = null;
-
-                if ($pairedOrder && $log->status === 'picked_up') {
-                    $photoPath = $pairedOrder->pickup_photo;
-                    $photoType = 'pickup_proof';
-                    $photoTakenAt = $pairedOrder->picked_up_at;
-                } elseif ($pairedOrder && $log->status === 'delivered') {
-                    $photoPath = $pairedOrder->delivery_photo;
-                    $photoType = 'delivery_proof';
-                    $photoTakenAt = $pairedOrder->delivered_at;
-                }
-
-                if ($contactsAuthorized && !empty($photoPath)) {
-                    $entry['photo_url'] = str_starts_with($photoPath, 'http')
-                        ? $photoPath
-                        : url('storage/' . $photoPath);
-                    $entry['photo_type'] = $photoType;
-                    $entry['photo_taken_at'] = $photoTakenAt?->toIso8601String();
-                }
-
-                return $entry;
-            });
+        // Ambil timeline aktual terdeduplikasi dari shipment_logs
+        $timelineEntries = $this->buildNormalizedTimeline($shipment, $pairedOrder, $contactsAuthorized, 'customer');
 
         // Ambil lokasi terakhir kurir (jika ada)
         $courierLocation = null;
@@ -415,7 +587,13 @@ class TrackingService
             'vehicle_plate'         => $courierVehiclePlate,
             'courier'               => $courierDetails,
             'vehicle'               => !empty($courierVehicleDesc) ? $courierVehicleDesc : ($shipment->vehicle_type ?? $shipment->vehicle ?? 'motor'),
-            'timeline'              => $logs->toArray(),
+            'pickup_proof_photo_url'   => ($contactsAuthorized && !empty($pairedOrder?->pickup_photo))
+                ? (str_starts_with($pairedOrder->pickup_photo, 'http') ? $pairedOrder->pickup_photo : url('storage/' . ltrim($pairedOrder->pickup_photo, '/')))
+                : null,
+            'delivery_proof_photo_url' => ($contactsAuthorized && !empty($pairedOrder?->delivery_photo))
+                ? (str_starts_with($pairedOrder->delivery_photo, 'http') ? $pairedOrder->delivery_photo : url('storage/' . ltrim($pairedOrder->delivery_photo, '/')))
+                : null,
+            'timeline'              => $timelineEntries,
             'estimated_delivery'    => $shipment->estimated_delivery?->toIso8601String(),
         ];
     }

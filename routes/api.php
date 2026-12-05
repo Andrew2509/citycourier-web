@@ -51,7 +51,9 @@ Route::get('/couriers', [CourierController::class, 'index']);
 
 Route::prefix('geocoding')->group(function () {
     Route::get('/search', [GeocodingController::class, 'search']);
+    Route::get('/autocomplete', [GeocodingController::class, 'autocomplete']);
     Route::get('/reverse', [GeocodingController::class, 'reverse']);
+    Route::get('/details', [GeocodingController::class, 'details']);
 });
 
 Route::match(['get', 'post'], '/shipping/match-region', function (\Illuminate\Http\Request $request, App\Services\RajaOngkirMatcherService $matcher) {
@@ -165,9 +167,11 @@ Route::middleware('auth:sanctum')->group(function () {
 
     Route::get('/addresses', [App\Http\Controllers\Api\SavedAddressController::class, 'index']);
     Route::post('/addresses', [App\Http\Controllers\Api\SavedAddressController::class, 'store']);
+    Route::post('/addresses/manual', [App\Http\Controllers\Api\SavedAddressController::class, 'storeManual']);
     Route::put('/addresses/{address}', [App\Http\Controllers\Api\SavedAddressController::class, 'update']);
     Route::delete('/addresses/{address}', [App\Http\Controllers\Api\SavedAddressController::class, 'destroy']);
     Route::patch('/addresses/{address}/favorite', [App\Http\Controllers\Api\SavedAddressController::class, 'toggleFavorite']);
+    Route::patch('/addresses/{address}/default', [App\Http\Controllers\Api\SavedAddressController::class, 'setDefault']);
 
     Route::prefix('payment')->group(function () {
         Route::get('/methods', [PaymentController::class, 'methods']);

@@ -211,31 +211,23 @@ class OrderController extends Controller
             $data['transaction_info'] = null;
         }
 
-        // Timeline aktual dari shipment_logs (urut kronologis, tanpa fabrikasi)
+        // Foto bukti penjemputan & penerimaan (URL absolut jika tersedia)
+        $data['pickup_photo_url'] = !empty($order->pickup_photo)
+            ? (str_starts_with($order->pickup_photo, 'http') ? $order->pickup_photo : url('storage/' . ltrim($order->pickup_photo, '/')))
+            : null;
+        $data['delivery_photo_url'] = !empty($order->delivery_photo)
+            ? (str_starts_with($order->delivery_photo, 'http') ? $order->delivery_photo : url('storage/' . ltrim($order->delivery_photo, '/')))
+            : null;
+
+        // Timeline aktual terdeduplikasi & ternormalisasi khusus peran kurir
         $timeline = [];
-        if ($order->shipment && $order->shipment->relationLoaded('logs')) {
-            $statusLabels = [
-                'pending'    => 'Pesanan Dibuat',
-                'confirmed'  => 'Pesanan Dikonfirmasi',
-                'assigned'   => 'Kurir Menerima Pesanan',
-                'picking_up' => 'Kurir Menuju Lokasi Pickup',
-                'picked_up'  => 'Barang Berhasil Dijemput',
-                'delivering' => 'Barang Dalam Perjalanan',
-                'in_transit' => 'Barang Dalam Perjalanan',
-                'delivered'  => 'Pesanan Selesai',
-                'cancelled'  => 'Pesanan Dibatalkan',
-            ];
-            $timeline = $order->shipment->logs
-                ->sortBy('created_at')
-                ->values()
-                ->map(fn ($log) => [
-                    'status' => $log->status,
-                    'label' => $statusLabels[$log->status] ?? ucfirst((string) $log->status),
-                    'description' => $log->description,
-                    'location' => $log->location,
-                    'timestamp' => $log->created_at?->toIso8601String(),
-                ])
-                ->all();
+        if ($order->shipment) {
+            $timeline = $this->trackingService->buildNormalizedTimeline(
+                $order->shipment,
+                $order,
+                true,
+                'courier'
+            );
         }
         $data['timeline'] = $timeline;
 
@@ -561,18 +553,26 @@ class OrderController extends Controller
 
             try {
                 if ($newStatus === 'picking_up') {
-                    $updateData['pickup_started_at'] = $now;
+                    if ($order->pickup_started_at === null) {
+                        $updateData['pickup_started_at'] = $now;
+                    }
                 } elseif ($newStatus === 'picked_up') {
-                    $updateData['picked_up_at'] = $now;
+                    if ($order->picked_up_at === null) {
+                        $updateData['picked_up_at'] = $now;
+                    }
                     if ($request->hasFile('photo') && $pickupPhotoBlank) {
                         $proofStoreAttempted = true;
                         $storedProofPath = $request->file('photo')->store('orders/pickup', 'public');
                         $updateData['pickup_photo'] = $storedProofPath;
                     }
                 } elseif ($newStatus === 'delivering') {
-                    $updateData['delivering_at'] = $now;
+                    if ($order->delivering_at === null) {
+                        $updateData['delivering_at'] = $now;
+                    }
                 } elseif ($newStatus === 'delivered') {
-                    $updateData['delivered_at'] = $now;
+                    if ($order->delivered_at === null) {
+                        $updateData['delivered_at'] = $now;
+                    }
                     if ($request->hasFile('photo') && $deliveryPhotoBlank) {
                         $proofStoreAttempted = true;
                         $storedProofPath = $request->file('photo')->store('orders/delivery', 'public');
@@ -629,15 +629,21 @@ class OrderController extends Controller
                     ];
                     $statusDesc = $descriptions[$shipmentStatus] ?? 'Status pesanan diperbarui menjadi ' . $shipmentStatus;
 
-                    $this->trackingService->createStatusHistory(
-                        $shipment,
-                        $shipmentStatus,
-                        $courier->id,
-                        $request->latitude,
-                        $request->longitude,
-                        null,
-                        $statusDesc
-                    );
+                    // Catat event riwayat hanya saat benar-benar terjadi transisi status baru
+                    // (mencegah duplikasi log seperti "Segera Tiba" berulang akibat retry/refresh).
+                    $normalizedPrev = $this->trackingService->normalizeStatus($previousShipmentStatus);
+                    $normalizedNext = $this->trackingService->normalizeStatus($shipmentStatus);
+                    if ($normalizedPrev !== $normalizedNext || !$shipment->logs()->where('status', $normalizedNext)->exists()) {
+                        $this->trackingService->createStatusHistory(
+                            $shipment,
+                            $shipmentStatus,
+                            $courier->id,
+                            $request->latitude,
+                            $request->longitude,
+                            null,
+                            $statusDesc
+                        );
+                    }
 
                     // Catat telemetri lokasi kurir jika ada koordinat
                     if ($request->latitude && $request->longitude) {

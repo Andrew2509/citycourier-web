@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Models\Courier;
 use App\Services\AccountSecurityService;
+use App\Services\CustomerPrimaryAddressService;
 use App\Services\PhoneNumber;
 use App\Services\PhoneVerificationService;
 use App\Services\WhatsAppManager;
@@ -764,11 +765,29 @@ class AuthController extends Controller
         $user = $request->user();
 
         $validator = Validator::make($request->all(), [
-            'name' => 'required|string|max:255',
-            'email' => 'nullable|email',
-            'phone' => 'nullable|string|max:20',
-            'address' => 'nullable|string',
-            'photo' => 'nullable|image|mimes:jpg,jpeg,png|max:2048',
+            'name'             => 'required|string|max:255',
+            'email'            => 'nullable|email',
+            'phone'            => 'nullable|string|max:20',
+            'address'          => 'nullable|string|max:1000',
+            'street_name'      => 'nullable|string|max:255',
+            'house_number'     => 'nullable|string|max:50',
+            'village_name'     => 'nullable|string|max:120',
+            'village'          => 'nullable|string|max:120',
+            'subdistrict_id'   => 'nullable|string|max:64',
+            'subdistrict_name' => 'nullable|string|max:120',
+            'district'         => 'nullable|string|max:120',
+            'city_id'          => 'nullable|string|max:64',
+            'city_name'        => 'nullable|string|max:120',
+            'city'             => 'nullable|string|max:120',
+            'province_id'      => 'nullable|string|max:64',
+            'province_name'    => 'nullable|string|max:120',
+            'province'         => 'nullable|string|max:120',
+            'postal_code'      => 'nullable|string|max:20',
+            'notes'            => 'nullable|string|max:500',
+            'address_notes'    => 'nullable|string|max:500',
+            'latitude'         => 'nullable|numeric|between:-90,90',
+            'longitude'        => 'nullable|numeric|between:-180,180',
+            'photo'            => 'nullable|image|mimes:jpg,jpeg,png|max:2048',
         ]);
 
         if ($validator->fails()) {
@@ -779,10 +798,25 @@ class AuthController extends Controller
             ], 422);
         }
 
+        // Kondisi E: Jika pengguna mengisi alamat tetapi terlalu singkat/tidak lengkap, tolak dengan pesan jelas.
+        $rawAddress = $request->has('address') ? trim((string) $request->input('address')) : null;
+        if ($rawAddress !== null && $rawAddress !== '' && mb_strlen($rawAddress) < 5) {
+            return response()->json([
+                'success' => false,
+                'code'    => 'INCOMPLETE_ADDRESS',
+                'message' => 'Alamat belum lengkap. Mohon isi nama jalan, kelurahan/kecamatan, atau pilih lokasi dari peta.',
+                'errors'  => [
+                    'address' => ['Alamat minimal terdiri dari 5 karakter yang jelas.'],
+                ],
+            ], 422);
+        }
+
         $data = [
             'name' => trim((string) $request->name),
-            'address' => $request->address,
         ];
+        if ($request->has('address')) {
+            $data['address'] = $rawAddress !== '' ? $rawAddress : null;
+        }
 
         if ($request->filled('email')) {
             $email = strtolower(trim((string) $request->email));
@@ -818,14 +852,30 @@ class AuthController extends Controller
             $data['avatar'] = $path;
         }
 
-        $user->update($data);
+        $primaryAddressService = app(CustomerPrimaryAddressService::class);
+        $primaryAddress = null;
+
+        DB::transaction(function () use ($user, $data, $request, $rawAddress, $primaryAddressService, &$primaryAddress) {
+            $user->update($data);
+            $user->refresh();
+
+            if ($rawAddress !== null && $rawAddress !== '') {
+                $primaryAddress = $primaryAddressService->syncFromProfile($user, $request->all());
+            } else {
+                $primaryAddress = $primaryAddressService->getPrimaryAddress($user);
+            }
+        });
+
         $user->refresh();
 
         return response()->json([
             'success' => true,
-            'message' => 'Profil berhasil diperbarui.',
+            'message' => $primaryAddress !== null && $rawAddress !== null && $rawAddress !== ''
+                ? 'Profil berhasil diperbarui dan alamat utama Rumah telah disimpan ke Alamat Favorit.'
+                : 'Profil berhasil diperbarui.',
             'data' => array_merge([
-                'user' => $this->userPayload($user),
+                'user'            => $this->userPayload($user),
+                'primary_address' => $primaryAddress?->toArray(),
             ], $this->profileFlags($user)),
         ]);
     }
@@ -960,8 +1010,11 @@ class AuthController extends Controller
             return $this->otpErrorResponse($verification);
         }
 
+        $primaryAddressService = app(CustomerPrimaryAddressService::class);
+        $primaryAddress = null;
+
         try {
-            DB::transaction(function () use ($user, $phone, $request) {
+            DB::transaction(function () use ($user, $phone, $request, $primaryAddressService, &$primaryAddress) {
                 if ($this->otherUserWithPhone($phone, (int) $user->id) !== null) {
                     throw new \RuntimeException(self::PHONE_TAKEN_CODE);
                 }
@@ -976,10 +1029,18 @@ class AuthController extends Controller
                 }
 
                 if ($request->has('address')) {
-                    $updates['address'] = $request->address;
+                    $trimmedAddr = trim((string) $request->address);
+                    $updates['address'] = $trimmedAddr !== '' ? $trimmedAddr : null;
                 }
 
                 $user->forceFill($updates)->save();
+                $user->refresh();
+
+                if (trim((string) ($user->address ?? '')) !== '' && mb_strlen(trim((string) $user->address)) >= 5) {
+                    $primaryAddress = $primaryAddressService->syncFromProfile($user, $request->all());
+                } else {
+                    $primaryAddress = $primaryAddressService->getPrimaryAddress($user);
+                }
             });
         } catch (\RuntimeException $e) {
             if ($e->getMessage() === self::PHONE_TAKEN_CODE) {
@@ -1014,6 +1075,7 @@ class AuthController extends Controller
             'data' => array_merge([
                 'user' => $this->userPayload($user),
                 'phone_verified' => true,
+                'primary_address' => $primaryAddress?->toArray(),
             ], $this->profileFlags($user)),
         ]);
     }
@@ -1114,6 +1176,8 @@ class AuthController extends Controller
      */
     private function userPayload(User $user): array
     {
+        $primaryAddress = app(CustomerPrimaryAddressService::class)->getPrimaryAddress($user);
+
         return [
             'id' => $user->id,
             'name' => $user->name,
@@ -1122,6 +1186,7 @@ class AuthController extends Controller
             'phone_verified' => $user->hasVerifiedPhone(),
             'phone_verified_at' => $user->phone_verified_at?->toISOString(),
             'address' => $user->address,
+            'primary_address' => $primaryAddress?->toArray(),
             'photo_url' => $user->photo_url,
             'role' => $user->role,
             'registration_method' => $user->registrationMethod(),
