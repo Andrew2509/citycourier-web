@@ -12,6 +12,7 @@ use App\Modules\Wallet\Services\WalletLedgerManager;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
 class CustomerWalletController extends Controller
@@ -22,10 +23,26 @@ class CustomerWalletController extends Controller
         private readonly ?PayoutService $payoutService = null
     ) {}
 
+    private function safeSyncPendingPayouts(int $userId, int $limit = 10, bool $respectCooldown = true): void
+    {
+        try {
+            ($this->payoutService ?? app(PayoutService::class))->syncPendingPayoutsForCustomer(
+                $userId,
+                $limit,
+                $respectCooldown
+            );
+        } catch (\Throwable $e) {
+            Log::warning('Customer wallet payout sync skipped.', [
+                'user_id' => $userId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
     public function show(Request $request): JsonResponse
     {
         $user = $request->user();
-        ($this->payoutService ?? app(PayoutService::class))->syncPendingPayoutsForCustomer($user->id);
+        $this->safeSyncPendingPayouts($user->id);
         $wallet = $this->walletManager->getOrCreateCustomerWallet($user);
         $balance = $wallet->balanceRecord;
         $mode = $this->providerResolver->currentMode();
@@ -95,12 +112,13 @@ class CustomerWalletController extends Controller
     public function transactions(Request $request): JsonResponse
     {
         $user = $request->user();
-        ($this->payoutService ?? app(PayoutService::class))->syncPendingPayoutsForCustomer($user->id);
+        $this->safeSyncPendingPayouts($user->id);
         $wallet = $this->walletManager->getOrCreateCustomerWallet($user);
 
+        $page = max(1, (int) $request->integer('page', 1));
         $perPage = min(50, max(1, (int) $request->integer('per_page', 15)));
-        $type = $request->string('type')->toString();
-        $status = $request->string('status')->toString();
+        $type = strtolower(trim($request->string('type')->toString()));
+        $status = strtolower(trim($request->string('status')->toString()));
 
         $query = WalletTransaction::where('wallet_id', $wallet->id)
             ->orderByDesc('id');
@@ -108,6 +126,8 @@ class CustomerWalletController extends Controller
         if ($type !== '' && $type !== 'all') {
             if ($type === 'withdrawal') {
                 $query->whereIn('type', ['withdrawal', 'payout', 'payout_reversal']);
+            } elseif (in_array($type, ['order_payment', 'payment'], true)) {
+                $query->whereIn('type', ['order_payment', 'payment']);
             } else {
                 $query->where('type', $type);
             }
@@ -116,22 +136,22 @@ class CustomerWalletController extends Controller
             $query->where('status', $status);
         }
 
-        $paginator = $query->paginate($perPage);
+        $paginator = $query->paginate($perPage, ['*'], 'page', $page);
 
         $items = collect($paginator->items())->map(fn (WalletTransaction $tx) => [
             'id' => $tx->id,
             'type' => $tx->type,
             'direction' => $tx->direction ?? ((float) $tx->amount >= 0 ? 'credit' : 'debit'),
-            'amount' => (int) ($tx->amount_idr ?? abs((int) round((float) $tx->amount))),
+            'amount' => $tx->amount_idr !== null ? (int) $tx->amount_idr : abs((int) round((float) $tx->amount)),
             'signed_amount' => (int) round((float) $tx->amount),
             'balance_after' => $tx->balance_after !== null ? (int) $tx->balance_after : null,
-            'status' => $tx->status,
+            'status' => $tx->status ?: 'completed',
             'reference_id' => $tx->reference ?? $tx->reference_id,
-            'description' => $tx->description,
+            'description' => (string) ($tx->description ?? ''),
             'mode' => $tx->mode ?? 'sandbox',
-            'metadata' => $tx->metadata ?? [],
+            'metadata' => is_array($tx->metadata) ? $tx->metadata : [],
             'created_at' => $tx->created_at?->toIso8601String(),
-        ]);
+        ])->values();
 
         return response()->json([
             'success' => true,
@@ -151,7 +171,7 @@ class CustomerWalletController extends Controller
     public function transactionDetail(Request $request, int $id): JsonResponse
     {
         $user = $request->user();
-        ($this->payoutService ?? app(PayoutService::class))->syncPendingPayoutsForCustomer($user->id, 10, false);
+        $this->safeSyncPendingPayouts($user->id, 10, false);
         $wallet = $this->walletManager->getOrCreateCustomerWallet($user);
 
         $tx = WalletTransaction::where('wallet_id', $wallet->id)->findOrFail($id);
@@ -180,7 +200,7 @@ class CustomerWalletController extends Controller
     public function notifications(Request $request): JsonResponse
     {
         $user = $request->user();
-        ($this->payoutService ?? app(PayoutService::class))->syncPendingPayoutsForCustomer($user->id);
+        $this->safeSyncPendingPayouts($user->id);
 
         $items = collect();
 
