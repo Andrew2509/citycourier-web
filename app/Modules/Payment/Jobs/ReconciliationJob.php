@@ -3,6 +3,7 @@
 namespace App\Modules\Payment\Jobs;
 
 use App\Modules\Ledger\Services\LedgerReconciliationService;
+use App\Modules\Payout\Services\PayoutService;
 use App\Modules\Wallet\Services\WalletLedgerManager;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -14,8 +15,10 @@ class ReconciliationJob implements ShouldQueue
 
     public function handle(
         LedgerReconciliationService $reconciliationService,
-        WalletLedgerManager $walletManager
+        WalletLedgerManager $walletManager,
+        ?PayoutService $payoutService = null
     ): void {
+        $syncedPayouts = ($payoutService ?? app(PayoutService::class))->syncAllPendingPayouts(50, false);
         $report = $reconciliationService->runReconciliation();
 
         $walletManager->writeAuditLog(
@@ -27,6 +30,7 @@ class ReconciliationJob implements ShouldQueue
             null,
             null,
             [
+                'synced_payouts' => $syncedPayouts,
                 'is_clean' => $report['is_clean'],
                 'wallets_checked' => $report['wallets_checked'],
                 'mismatched_wallets_count' => $report['mismatched_wallets_count'],

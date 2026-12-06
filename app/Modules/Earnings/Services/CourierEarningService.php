@@ -360,18 +360,31 @@ class CourierEarningService
         $this->syncDeliveredOrdersForCourier($courier);
 
         // Tentukan rentang periode yang dipilih
-        $normalizedPeriod = in_array($period, ['today', 'week', 'month', 'custom'], true)
+        $normalizedPeriod = in_array($period, ['today', 'week', 'month', 'year', 'custom'], true)
             ? $period
             : 'month';
 
         if ($normalizedPeriod === 'today') {
             $rangeStart = $now->copy()->startOfDay();
             $rangeEnd = $now->copy()->endOfDay();
+            $prevStart = $now->copy()->subDay()->startOfDay();
+            $prevEnd = $now->copy()->subDay()->endOfDay();
+            $comparisonLabel = 'dari kemarin';
             $periodLabel = 'Hari Ini ('.$now->format('d M Y').')';
         } elseif ($normalizedPeriod === 'week') {
             $rangeStart = $now->copy()->startOfWeek(Carbon::MONDAY)->startOfDay();
             $rangeEnd = $now->copy()->endOfWeek(Carbon::SUNDAY)->endOfDay();
+            $prevStart = $rangeStart->copy()->subWeek()->startOfDay();
+            $prevEnd = $rangeEnd->copy()->subWeek()->endOfDay();
+            $comparisonLabel = 'dari minggu lalu';
             $periodLabel = 'Minggu Ini ('.$rangeStart->format('d M').' - '.$rangeEnd->format('d M Y').')';
+        } elseif ($normalizedPeriod === 'year') {
+            $rangeStart = $now->copy()->startOfYear()->startOfDay();
+            $rangeEnd = $now->copy()->endOfYear()->endOfDay();
+            $prevStart = $now->copy()->subYear()->startOfYear()->startOfDay();
+            $prevEnd = $now->copy()->subYear()->endOfYear()->endOfDay();
+            $comparisonLabel = 'dari tahun lalu';
+            $periodLabel = 'Tahun Ini ('.$now->format('Y').')';
         } elseif ($normalizedPeriod === 'custom' && $startDate && $endDate) {
             try {
                 $parsedStart = Carbon::parse($startDate, $tz)->startOfDay();
@@ -379,23 +392,35 @@ class CourierEarningService
                 if ($parsedEnd->lt($parsedStart)) {
                     [$parsedStart, $parsedEnd] = [$parsedEnd->copy()->startOfDay(), $parsedStart->copy()->endOfDay()];
                 }
-                // Batasi rentang custom maksimal 90 hari agar query & grafik tetap efisien
-                if ($parsedStart->diffInDays($parsedEnd) > 90) {
-                    $parsedStart = $parsedEnd->copy()->subDays(90)->startOfDay();
+                // Batasi rentang custom maksimal 366 hari agar query & grafik tetap efisien
+                if ($parsedStart->diffInDays($parsedEnd) > 366) {
+                    $parsedStart = $parsedEnd->copy()->subDays(366)->startOfDay();
                 }
                 $rangeStart = $parsedStart;
                 $rangeEnd = $parsedEnd;
-                $periodLabel = $rangeStart->format('d M Y').' - '.$rangeEnd->format('d M Y');
+                $spanDays = max(1, (int) $rangeStart->diffInDays($rangeEnd) + 1);
+                $prevStart = $rangeStart->copy()->subDays($spanDays)->startOfDay();
+                $prevEnd = $rangeStart->copy()->subSecond();
+                $comparisonLabel = 'dari periode sebelumnya';
+                $periodLabel = $rangeStart->toDateString() === $rangeEnd->toDateString()
+                    ? $rangeStart->format('d M Y')
+                    : $rangeStart->format('d M Y').' - '.$rangeEnd->format('d M Y');
             } catch (\Throwable) {
                 $normalizedPeriod = 'month';
                 $rangeStart = $now->copy()->startOfMonth()->startOfDay();
                 $rangeEnd = $now->copy()->endOfMonth()->endOfDay();
+                $prevStart = $now->copy()->subMonthNoOverflow()->startOfMonth()->startOfDay();
+                $prevEnd = $now->copy()->subMonthNoOverflow()->endOfMonth()->endOfDay();
+                $comparisonLabel = 'dari bulan lalu';
                 $periodLabel = 'Bulan Ini ('.$now->format('M Y').')';
             }
         } else {
             $normalizedPeriod = 'month';
             $rangeStart = $now->copy()->startOfMonth()->startOfDay();
             $rangeEnd = $now->copy()->endOfMonth()->endOfDay();
+            $prevStart = $now->copy()->subMonthNoOverflow()->startOfMonth()->startOfDay();
+            $prevEnd = $now->copy()->subMonthNoOverflow()->endOfMonth()->endOfDay();
+            $comparisonLabel = 'dari bulan lalu';
             $periodLabel = 'Bulan Ini ('.$now->format('M Y').')';
         }
 
@@ -425,6 +450,12 @@ class CourierEarningService
                         ? Carbon::parse($row->order->delivered_at)->timezone($tz)
                         : ($row->created_at ? Carbon::parse($row->created_at)->timezone($tz) : $now->copy()));
 
+                $senderName = $row->shipment?->sender_name
+                    ?: ($row->order?->pickup_contact_name ?: $row->order?->customer_name);
+                $receiverName = $row->shipment?->receiver_name ?: $row->order?->receiver_name;
+                $pickupAddress = $row->order?->pickup_address ?: $row->shipment?->sender_address;
+                $deliveryAddress = $row->order?->delivery_address ?: $row->shipment?->receiver_address;
+
                 $recordsByOrderId[$key] = [
                     'id' => $row->id,
                     'order_id' => $row->order_id,
@@ -432,6 +463,11 @@ class CourierEarningService
                     'reference' => $row->reference,
                     'order_number' => $row->order?->order_number ?? ($row->metadata['order_number'] ?? ('#'.$row->order_id)),
                     'tracking_number' => $row->shipment?->tracking_number ?? $row->order?->tracking_number ?? $row->order?->order_number,
+                    'sender_name' => $senderName ?: null,
+                    'receiver_name' => $receiverName ?: null,
+                    'pickup_address' => $pickupAddress ?: null,
+                    'delivery_address' => $deliveryAddress ?: null,
+                    'payment_method' => $row->shipment?->payment_method,
                     'gross_amount' => (int) $row->gross_amount,
                     'commission_rate' => (float) $row->commission_rate,
                     'commission_amount' => (int) $row->commission_amount,
@@ -475,6 +511,11 @@ class CourierEarningService
                     'reference' => 'ORD-'.$order->id,
                     'order_number' => $order->order_number,
                     'tracking_number' => $order->tracking_number,
+                    'sender_name' => ($order->shipment?->sender_name ?: ($order->pickup_contact_name ?: $order->customer_name)) ?: null,
+                    'receiver_name' => ($order->shipment?->receiver_name ?: $order->receiver_name) ?: null,
+                    'pickup_address' => ($order->pickup_address ?: $order->shipment?->sender_address) ?: null,
+                    'delivery_address' => ($order->delivery_address ?: $order->shipment?->receiver_address) ?: null,
+                    'payment_method' => $order->shipment?->payment_method,
                     'gross_amount' => $gross,
                     'commission_rate' => $commissionRate,
                     'commission_amount' => $commission,
@@ -495,6 +536,8 @@ class CourierEarningService
         $weekEnd = $now->copy()->endOfWeek(Carbon::SUNDAY)->endOfDay();
         $monthStart = $now->copy()->startOfMonth()->startOfDay();
         $monthEnd = $now->copy()->endOfMonth()->endOfDay();
+        $yearStart = $now->copy()->startOfYear()->startOfDay();
+        $yearEnd = $now->copy()->endOfYear()->endOfDay();
 
         $totalGross = 0;
         $totalCommission = 0;
@@ -502,6 +545,7 @@ class CourierEarningService
         $todayEarnings = 0;
         $weekEarnings = 0;
         $monthEarnings = 0;
+        $yearEarnings = 0;
         $todayOrdersCount = 0;
         $completedOrdersCount = count($allRecords);
         $earningOrdersCount = 0;
@@ -511,7 +555,16 @@ class CourierEarningService
         $periodNet = 0;
         $periodCompletedCount = 0;
         $periodEarningCount = 0;
+        $prevPeriodNet = 0;
+        $prevPeriodOrdersCount = 0;
         $periodRecords = [];
+        $calendarDays = [];
+        $monthlyMap = [];
+        $monthNamesId = [
+            1 => 'Januari', 2 => 'Februari', 3 => 'Maret', 4 => 'April',
+            5 => 'Mei', 6 => 'Juni', 7 => 'Juli', 8 => 'Agustus',
+            9 => 'September', 10 => 'Oktober', 11 => 'November', 12 => 'Desember',
+        ];
 
         foreach ($allRecords as $rec) {
             $dt = $rec['earned_at'];
@@ -536,6 +589,41 @@ class CourierEarningService
             if ($dt->between($monthStart, $monthEnd)) {
                 $monthEarnings += $net;
             }
+            if ($dt->between($yearStart, $yearEnd)) {
+                $yearEarnings += $net;
+            }
+
+            $dayKey = $dt->toDateString();
+            if (!isset($calendarDays[$dayKey])) {
+                $calendarDays[$dayKey] = [
+                    'date' => $dayKey,
+                    'net_amount' => 0,
+                    'gross_amount' => 0,
+                    'orders_count' => 0,
+                ];
+            }
+            $calendarDays[$dayKey]['net_amount'] += $net;
+            $calendarDays[$dayKey]['gross_amount'] += $gross;
+            $calendarDays[$dayKey]['orders_count']++;
+
+            $monthKey = $dt->format('Y-m');
+            if (!isset($monthlyMap[$monthKey])) {
+                $monthlyMap[$monthKey] = [
+                    'month_key' => $monthKey,
+                    'label' => ($monthNamesId[(int) $dt->month] ?? $dt->format('M')).' '.$dt->year,
+                    'net_amount' => 0,
+                    'gross_amount' => 0,
+                    'orders_count' => 0,
+                ];
+            }
+            $monthlyMap[$monthKey]['net_amount'] += $net;
+            $monthlyMap[$monthKey]['gross_amount'] += $gross;
+            $monthlyMap[$monthKey]['orders_count']++;
+
+            if ($dt->between($prevStart, $prevEnd)) {
+                $prevPeriodNet += $net;
+                $prevPeriodOrdersCount++;
+            }
 
             if ($dt->between($rangeStart, $rangeEnd)) {
                 $periodGross += $gross;
@@ -548,6 +636,12 @@ class CourierEarningService
                 $periodRecords[] = $rec;
             }
         }
+
+        krsort($monthlyMap);
+        $monthlyBreakdown = array_values($monthlyMap);
+        $comparisonPercent = $prevPeriodNet > 0
+            ? round((($periodNet - $prevPeriodNet) / $prevPeriodNet) * 100, 1)
+            : null;
 
         // Bangun data grafik berdasarkan periode aktual
         $chart = $this->buildEarningsChartSeries($normalizedPeriod, $rangeStart, $rangeEnd, $periodRecords);
@@ -603,6 +697,11 @@ class CourierEarningService
             'reference' => $r['reference'],
             'order_number' => $r['order_number'],
             'tracking_number' => $r['tracking_number'],
+            'sender_name' => $r['sender_name'],
+            'receiver_name' => $r['receiver_name'],
+            'pickup_address' => $r['pickup_address'],
+            'delivery_address' => $r['delivery_address'],
+            'payment_method' => $r['payment_method'],
             'gross_amount' => $r['gross_amount'],
             'commission_rate' => $r['commission_rate'],
             'commission_amount' => $r['commission_amount'],
@@ -616,7 +715,7 @@ class CourierEarningService
                 default => ucfirst((string) $r['status']),
             },
             'earned_at' => $r['earned_at']->toIso8601String(),
-        ], array_slice($periodRecords, 0, 50));
+        ], array_slice($periodRecords, 0, 100));
 
         $withdrawalsHistory = array_map(function ($w) {
             unset($w['created_at_carbon']);
@@ -640,6 +739,7 @@ class CourierEarningService
                 'today_earnings' => $todayEarnings,
                 'week_earnings' => $weekEarnings,
                 'month_earnings' => $monthEarnings,
+                'year_earnings' => $yearEarnings,
                 'today_orders_count' => $todayOrdersCount,
                 'completed_orders_count' => $completedOrdersCount,
                 'earning_orders_count' => $earningOrdersCount,
@@ -648,6 +748,10 @@ class CourierEarningService
                 'period_commission' => $periodCommission,
                 'period_completed_orders_count' => $periodCompletedCount,
                 'period_earning_orders_count' => $periodEarningCount,
+                'previous_period_net_earnings' => $prevPeriodNet,
+                'previous_period_orders_count' => $prevPeriodOrdersCount,
+                'comparison_percent' => $comparisonPercent,
+                'comparison_label' => $comparisonLabel,
             ],
             'wallet' => [
                 'available_balance' => $availableBalance,
@@ -657,6 +761,8 @@ class CourierEarningService
             ],
             'has_chart_data' => $hasChartData,
             'chart' => $chart,
+            'calendar_days' => $calendarDays,
+            'monthly_breakdown' => $monthlyBreakdown,
             'earnings_history' => $earningsHistory,
             'withdrawals_history' => $withdrawalsHistory,
         ];
@@ -675,18 +781,11 @@ class CourierEarningService
         $buckets = [];
 
         if ($period === 'today') {
-            $slots = [
-                ['key' => '00', 'label' => '00-04', 'start' => 0, 'end' => 3],
-                ['key' => '04', 'label' => '04-08', 'start' => 4, 'end' => 7],
-                ['key' => '08', 'label' => '08-12', 'start' => 8, 'end' => 11],
-                ['key' => '12', 'label' => '12-16', 'start' => 12, 'end' => 15],
-                ['key' => '16', 'label' => '16-20', 'start' => 16, 'end' => 19],
-                ['key' => '20', 'label' => '20-24', 'start' => 20, 'end' => 23],
-            ];
-            foreach ($slots as $slot) {
-                $buckets[$slot['key']] = [
-                    'date_key' => $rangeStart->toDateString().' '.$slot['label'],
-                    'label' => $slot['label'],
+            for ($hour = 0; $hour <= 23; $hour++) {
+                $hStr = str_pad((string) $hour, 2, '0', STR_PAD_LEFT);
+                $buckets[$hStr] = [
+                    'date_key' => $rangeStart->toDateString().' '.$hStr.':00',
+                    'label' => $hStr.':00',
                     'gross_amount' => 0,
                     'commission_amount' => 0,
                     'net_amount' => 0,
@@ -694,14 +793,12 @@ class CourierEarningService
                 ];
             }
             foreach ($records as $rec) {
-                $hour = (int) $rec['earned_at']->hour;
-                $slotIdx = (int) floor($hour / 4) * 4;
-                $key = str_pad((string) $slotIdx, 2, '0', STR_PAD_LEFT);
-                if (isset($buckets[$key])) {
-                    $buckets[$key]['gross_amount'] += $rec['gross_amount'];
-                    $buckets[$key]['commission_amount'] += $rec['commission_amount'];
-                    $buckets[$key]['net_amount'] += $rec['net_amount'];
-                    $buckets[$key]['orders_count']++;
+                $hStr = str_pad((string) $rec['earned_at']->hour, 2, '0', STR_PAD_LEFT);
+                if (isset($buckets[$hStr])) {
+                    $buckets[$hStr]['gross_amount'] += $rec['gross_amount'];
+                    $buckets[$hStr]['commission_amount'] += $rec['commission_amount'];
+                    $buckets[$hStr]['net_amount'] += $rec['net_amount'];
+                    $buckets[$hStr]['orders_count']++;
                 }
             }
 
@@ -736,8 +833,90 @@ class CourierEarningService
             return array_values($buckets);
         }
 
+        if ($period === 'month') {
+            $cursor = $rangeStart->copy();
+            while ($cursor->lte($rangeEnd)) {
+                $key = $cursor->toDateString();
+                $buckets[$key] = [
+                    'date_key' => $key,
+                    'label' => (string) $cursor->day,
+                    'gross_amount' => 0,
+                    'commission_amount' => 0,
+                    'net_amount' => 0,
+                    'orders_count' => 0,
+                ];
+                $cursor->addDay();
+            }
+            foreach ($records as $rec) {
+                $key = $rec['earned_at']->toDateString();
+                if (isset($buckets[$key])) {
+                    $buckets[$key]['gross_amount'] += $rec['gross_amount'];
+                    $buckets[$key]['commission_amount'] += $rec['commission_amount'];
+                    $buckets[$key]['net_amount'] += $rec['net_amount'];
+                    $buckets[$key]['orders_count']++;
+                }
+            }
+
+            return array_values($buckets);
+        }
+
+        if ($period === 'year') {
+            $monthShort = [
+                1 => 'Jan', 2 => 'Feb', 3 => 'Mar', 4 => 'Apr',
+                5 => 'Mei', 6 => 'Jun', 7 => 'Jul', 8 => 'Agu',
+                9 => 'Sep', 10 => 'Okt', 11 => 'Nov', 12 => 'Des',
+            ];
+            for ($m = 1; $m <= 12; $m++) {
+                $mKey = $rangeStart->year.'-'.str_pad((string) $m, 2, '0', STR_PAD_LEFT);
+                $buckets[$mKey] = [
+                    'date_key' => $mKey,
+                    'label' => $monthShort[$m] ?? (string) $m,
+                    'gross_amount' => 0,
+                    'commission_amount' => 0,
+                    'net_amount' => 0,
+                    'orders_count' => 0,
+                ];
+            }
+            foreach ($records as $rec) {
+                $mKey = $rec['earned_at']->format('Y-m');
+                if (isset($buckets[$mKey])) {
+                    $buckets[$mKey]['gross_amount'] += $rec['gross_amount'];
+                    $buckets[$mKey]['commission_amount'] += $rec['commission_amount'];
+                    $buckets[$mKey]['net_amount'] += $rec['net_amount'];
+                    $buckets[$mKey]['orders_count']++;
+                }
+            }
+
+            return array_values($buckets);
+        }
+
         $totalDays = (int) $rangeStart->diffInDays($rangeEnd) + 1;
-        if ($period === 'custom' && $totalDays <= 14) {
+        if ($totalDays === 1) {
+            for ($hour = 0; $hour <= 23; $hour++) {
+                $hStr = str_pad((string) $hour, 2, '0', STR_PAD_LEFT);
+                $buckets[$hStr] = [
+                    'date_key' => $rangeStart->toDateString().' '.$hStr.':00',
+                    'label' => $hStr.':00',
+                    'gross_amount' => 0,
+                    'commission_amount' => 0,
+                    'net_amount' => 0,
+                    'orders_count' => 0,
+                ];
+            }
+            foreach ($records as $rec) {
+                $hStr = str_pad((string) $rec['earned_at']->hour, 2, '0', STR_PAD_LEFT);
+                if (isset($buckets[$hStr])) {
+                    $buckets[$hStr]['gross_amount'] += $rec['gross_amount'];
+                    $buckets[$hStr]['commission_amount'] += $rec['commission_amount'];
+                    $buckets[$hStr]['net_amount'] += $rec['net_amount'];
+                    $buckets[$hStr]['orders_count']++;
+                }
+            }
+
+            return array_values($buckets);
+        }
+
+        if ($period === 'custom' && $totalDays <= 31) {
             $cursor = $rangeStart->copy();
             while ($cursor->lte($rangeEnd)) {
                 $key = $cursor->toDateString();

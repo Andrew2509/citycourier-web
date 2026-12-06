@@ -211,6 +211,9 @@ class XenditPayoutService
         if (! $creds['configured']) {
             throw new RuntimeException('Xendit secret key is not configured for payouts.');
         }
+        if (! empty($creds['environment_mismatch'])) {
+            throw new RuntimeException((string) ($creds['environment_mismatch_message'] ?? 'Environment Xendit tidak sesuai dengan secret key.'));
+        }
 
         $channelCode = $this->normalizeChannelCode((string) ($payload['channel_code'] ?? ''));
         $isEwallet = array_key_exists($channelCode, self::EWALLET_CHANNELS);
@@ -248,22 +251,33 @@ class XenditPayoutService
             ->post("{$baseUrl}/v2/payouts", $body);
 
         if (! $response->successful()) {
+            $httpStatus = $response->status();
             $errJson = $response->json() ?: [];
-            throw new RuntimeException(
-                'Xendit payout failed: '.($errJson['message'] ?? ('HTTP '.$response->status()))
-            );
+            $errCode = (string) ($errJson['error_code'] ?? ('HTTP_'.$httpStatus));
+            $errMessage = (string) ($errJson['message'] ?? ('HTTP '.$httpStatus));
+
+            if (in_array($httpStatus, [408, 429, 500, 502, 503, 504], true)) {
+                throw new RuntimeException("Xendit payout gateway timeout/unavailable ({$errCode}): {$errMessage}");
+            }
+
+            throw new RuntimeException("Xendit payout failed ({$errCode}): {$errMessage}");
         }
 
         $json = $response->json() ?: [];
+        $rawStatus = strtoupper(trim((string) ($json['status'] ?? 'ACCEPTED')));
+        $requiresAction = $rawStatus === 'REQUIRES_ACTION';
 
         return [
             'provider' => 'xendit',
-            'mode' => str_starts_with($secretKey, 'xnd_development_') ? 'sandbox' : 'production',
+            'mode' => $creds['is_sandbox'] ? 'sandbox' : 'production',
             'is_simulated' => false,
             'provider_reference' => (string) ($json['id'] ?? $reference),
-            'status' => $this->normalizeStatus((string) ($json['status'] ?? 'ACCEPTED')),
-            'failure_code' => $json['failure_code'] ?? null,
-            'failure_reason' => null,
+            'status' => $this->normalizeStatus($rawStatus),
+            'raw_status' => $rawStatus,
+            'requires_action' => $requiresAction,
+            'estimated_arrival_time' => $json['estimated_arrival_time'] ?? null,
+            'failure_code' => $json['failure_code'] ?? ($requiresAction ? 'REQUIRES_ACTION' : null),
+            'failure_reason' => $json['failure_reason'] ?? ($requiresAction ? 'Payout membutuhkan tindakan lanjutan di Xendit (REQUIRES_ACTION).' : null),
             'raw_payload' => $json,
         ];
     }
@@ -278,6 +292,9 @@ class XenditPayoutService
         $creds = $this->credentials->xendit();
         if (! $creds['configured']) {
             throw new RuntimeException('Xendit secret key is not configured.');
+        }
+        if (! empty($creds['environment_mismatch'])) {
+            throw new RuntimeException((string) ($creds['environment_mismatch_message'] ?? 'Environment Xendit tidak sesuai dengan secret key.'));
         }
 
         $baseUrl = $creds['base_url'];
@@ -332,11 +349,17 @@ class XenditPayoutService
             ];
         }
 
+        $rawStatus = strtoupper(trim((string) ($json['status'] ?? 'PROCESSING')));
+        $requiresAction = $rawStatus === 'REQUIRES_ACTION';
+
         return [
-            'status' => $this->normalizeStatus((string) ($json['status'] ?? 'PROCESSING')),
+            'status' => $this->normalizeStatus($rawStatus),
+            'raw_status' => $rawStatus,
+            'requires_action' => $requiresAction,
+            'estimated_arrival_time' => $json['estimated_arrival_time'] ?? null,
             'provider_reference' => (string) ($json['id'] ?? $providerReference),
-            'failure_code' => $json['failure_code'] ?? null,
-            'failure_reason' => $json['failure_code'] ?? null,
+            'failure_code' => $json['failure_code'] ?? ($requiresAction ? 'REQUIRES_ACTION' : null),
+            'failure_reason' => $json['failure_reason'] ?? $json['failure_code'] ?? ($requiresAction ? 'Payout membutuhkan tindakan lanjutan di Xendit (REQUIRES_ACTION).' : null),
             'raw_payload' => $json,
         ];
     }
@@ -368,20 +391,25 @@ class XenditPayoutService
         $data = is_array($payload['data'] ?? null) ? $payload['data'] : $payload;
         $event = (string) ($payload['event'] ?? 'xendit.payout');
 
-        $rawStatus = (string) ($data['status'] ?? $payload['status'] ?? match ($event) {
-            'payout.succeeded', 'v3_payout.succeeded' => 'SUCCEEDED',
-            'payout.failed', 'v3_payout.failed' => 'FAILED',
-            'payout.reversed', 'v3_payout.reversed' => 'REVERSED',
+        $rawStatus = strtoupper(trim((string) ($data['status'] ?? $payload['status'] ?? match ($event) {
+            'payout.succeeded', 'v3_payout.succeeded', 'disbursement.succeeded', 'disbursement.completed' => 'SUCCEEDED',
+            'payout.failed', 'v3_payout.failed', 'disbursement.failed' => 'FAILED',
+            'payout.reversed', 'v3_payout.reversed', 'disbursement.reversed' => 'REVERSED',
+            'payout.requires_action' => 'REQUIRES_ACTION',
             default => 'PROCESSING',
-        });
+        })));
+        $requiresAction = $rawStatus === 'REQUIRES_ACTION';
 
         return [
             'event_type' => $event,
             'external_id' => (string) ($data['reference_id'] ?? $payload['reference_id'] ?? $data['external_id'] ?? $payload['external_id'] ?? ''),
             'provider_reference' => (string) ($data['id'] ?? $payload['id'] ?? ''),
             'status' => $this->normalizeStatus($rawStatus),
-            'failure_code' => $data['failure_code'] ?? $payload['failure_code'] ?? null,
-            'failure_reason' => $data['failure_code'] ?? $data['failure_reason'] ?? $payload['failure_code'] ?? null,
+            'raw_status' => $rawStatus,
+            'requires_action' => $requiresAction,
+            'estimated_arrival_time' => $data['estimated_arrival_time'] ?? null,
+            'failure_code' => $data['failure_code'] ?? $payload['failure_code'] ?? ($requiresAction ? 'REQUIRES_ACTION' : null),
+            'failure_reason' => $data['failure_reason'] ?? $data['failure_code'] ?? $payload['failure_code'] ?? ($requiresAction ? 'Payout membutuhkan tindakan lanjutan di Xendit (REQUIRES_ACTION).' : null),
         ];
     }
 
@@ -399,8 +427,9 @@ class XenditPayoutService
     {
         return match (strtoupper(trim($status))) {
             'SUCCEEDED', 'COMPLETED', 'SETTLED', 'SUCCESS' => 'completed',
-            'FAILED', 'CANCELLED', 'CANCELED', 'EXPIRED' => 'failed',
+            'FAILED', 'CANCELLED', 'CANCELED', 'EXPIRED', 'VOIDED' => 'failed',
             'REVERSED' => 'reversed',
+            'REQUIRES_ACTION', 'ACCEPTED', 'PENDING', 'PROCESSING', 'LOCKED', 'REQUESTED' => 'processing',
             default => 'processing',
         };
     }

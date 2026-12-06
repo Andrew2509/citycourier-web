@@ -190,8 +190,23 @@ class FinanceController extends Controller
         $payouts = $query->paginate(20)->withQueryString();
         $minPayout = $this->payoutService->minCourierPayoutIdr();
         $autoEnabled = $this->payoutService->isCourierAutoPayoutEnabled();
+        $activeProvider = $this->providerResolver->safePayoutProviderCode();
+        $mode = $this->providerResolver->currentMode();
+        $stuckCount = PayoutTransaction::where('owner_type', 'courier')
+            ->whereIn('status', ['pending', 'processing'])
+            ->get()
+            ->filter(fn (PayoutTransaction $p) => $p->needsAdminAttention())
+            ->count();
 
-        return view('admin.finance.payouts', compact('payouts', 'status', 'minPayout', 'autoEnabled'));
+        return view('admin.finance.payouts', compact(
+            'payouts',
+            'status',
+            'minPayout',
+            'autoEnabled',
+            'activeProvider',
+            'mode',
+            'stuckCount'
+        ));
     }
 
     public function triggerAutoPayouts(): RedirectResponse
@@ -302,6 +317,9 @@ class FinanceController extends Controller
         ];
 
         Setting::set('payment_wallet_mode', $validated['payment_wallet_mode'], 'finance');
+        if (in_array($validated['payment_wallet_mode'], ['sandbox', 'production'], true)) {
+            Setting::set('xendit_environment', $validated['payment_wallet_mode'], 'xendit');
+        }
         Setting::set('payment_active_provider', $validated['payment_active_provider'], 'finance');
         Setting::set('payout_active_provider', $validated['payout_active_provider'], 'finance');
         Setting::set('courier_commission_rate_percent', (string) $validated['courier_commission_rate_percent'], 'finance');

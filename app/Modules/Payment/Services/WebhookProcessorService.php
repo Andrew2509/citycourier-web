@@ -244,12 +244,35 @@ class WebhookProcessorService
         if ($payout) {
             if ($status === 'completed') {
                 $this->payoutService->markPayoutSucceeded($payout, $providerRef ?: $payout->provider_reference);
-            } elseif (in_array($status, ['failed', 'reversed'], true)) {
+            } elseif ($status === 'reversed') {
+                $this->payoutService->markPayoutReversed(
+                    $payout,
+                    (string) ($parsed['failure_code'] ?? 'PAYOUT_REVERSED'),
+                    (string) ($parsed['failure_reason'] ?? 'Payout reversed reported via webhook')
+                );
+            } elseif ($status === 'failed') {
                 $this->payoutService->markPayoutFailedAndRelease(
                     $payout,
                     (string) ($parsed['failure_code'] ?? strtoupper($status)),
                     (string) ($parsed['failure_reason'] ?? "Payout {$status} reported via webhook")
                 );
+            } elseif (! in_array($payout->status, ['completed', 'failed', 'reversed'], true)) {
+                $requiresAction = (bool) ($parsed['requires_action'] ?? false);
+                $rawStatus = (string) ($parsed['raw_status'] ?? strtoupper($status));
+                if ($providerRef !== '' && empty($payout->provider_reference)) {
+                    $payout->provider_reference = $providerRef;
+                }
+                $payout->metadata = array_merge($payout->metadata ?? [], [
+                    'raw_status' => $rawStatus,
+                    'requires_action' => $requiresAction,
+                    'estimated_arrival_time' => $parsed['estimated_arrival_time'] ?? ($payout->metadata['estimated_arrival_time'] ?? null),
+                ]);
+                if ($requiresAction) {
+                    $payout->failure_code = (string) ($parsed['failure_code'] ?? 'REQUIRES_ACTION');
+                    $payout->failure_reason = (string) ($parsed['failure_reason'] ?? 'Payout membutuhkan tindakan lanjutan di Xendit.');
+                }
+                $payout->appendStatusHistory('processing', "Webhook status update: {$rawStatus}");
+                $payout->save();
             }
 
             return;

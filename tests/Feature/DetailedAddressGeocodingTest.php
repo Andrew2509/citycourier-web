@@ -320,4 +320,175 @@ class DetailedAddressGeocodingTest extends TestCase
         $this->assertEqualsWithDelta(-7.291234, (float) $saved->latitude, 0.0001);
         $this->assertEqualsWithDelta(112.791234, (float) $saved->longitude, 0.0001);
     }
+
+    public function test_search_matches_campus_abbreviations_government_and_hospital_categories(): void
+    {
+        $campusQuerySeen = null;
+
+        Http::fake([
+            'https://photon.komoot.io/api*' => function ($request) use (&$campusQuerySeen) {
+                $q = (string) ($request->data()['q'] ?? '');
+                if (str_contains(strtolower($q), '17 agustus')) {
+                    $campusQuerySeen = $q;
+
+                    return Http::response([
+                        'features' => [
+                            [
+                                'geometry' => ['coordinates' => [112.767175, -7.298285]],
+                                'properties' => [
+                                    'osm_id' => 9101,
+                                    'osm_type' => 'W',
+                                    'osm_key' => 'amenity',
+                                    'osm_value' => 'university',
+                                    'name' => 'Universitas 17 Agustus 1945 Surabaya',
+                                    'street' => 'Jalan Semolowaru',
+                                    'housenumber' => '45',
+                                    'locality' => 'Menur Pumpungan',
+                                    'district' => 'Sukolilo',
+                                    'city' => 'Surabaya',
+                                    'state' => 'Jawa Timur',
+                                    'postcode' => '60118',
+                                    'country' => 'Indonesia',
+                                ],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                if (str_contains(strtolower($q), 'kecamatan kalianget')) {
+                    return Http::response([
+                        'features' => [
+                            [
+                                'geometry' => ['coordinates' => [113.9371, -7.0522]],
+                                'properties' => [
+                                    'osm_id' => 9102,
+                                    'osm_type' => 'N',
+                                    'osm_key' => 'office',
+                                    'osm_value' => 'government',
+                                    'name' => 'Kantor Kecamatan Kalianget',
+                                    'street' => 'Jalan Raya Kalianget',
+                                    'city' => 'Sumenep',
+                                    'state' => 'Jawa Timur',
+                                    'country' => 'Indonesia',
+                                ],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                return Http::response(['features' => []], 200);
+            },
+            'https://nominatim.openstreetmap.org/search*' => Http::response([], 200),
+        ]);
+
+        $campusResp = $this->getJson('/api/geocoding/search?q=' . urlencode('UNTAG Surabaya'));
+        $campusResp->assertOk()
+            ->assertJsonPath('data.0.poi_name', 'Universitas 17 Agustus 1945 Surabaya')
+            ->assertJsonPath('data.0.category', 'KAMPUS / PENDIDIKAN')
+            ->assertJsonPath('data.0.street_name', 'Jalan Semolowaru');
+        $this->assertNotNull($campusQuerySeen);
+
+        $govResp = $this->getJson('/api/geocoding/search?q=' . urlencode('Kantor Camat Kalianget'));
+        $govResp->assertOk()
+            ->assertJsonPath('data.0.poi_name', 'Kantor Kecamatan Kalianget')
+            ->assertJsonPath('data.0.category', 'PEMERINTAHAN & PUBLIK')
+            ->assertJsonPath('data.0.city', 'Sumenep');
+    }
+
+    public function test_search_category_nearby_forwards_osm_tag_and_higher_bias_scale_to_photon(): void
+    {
+        $capturedParams = [];
+
+        Http::fake([
+            'https://photon.komoot.io/api*' => function ($request) use (&$capturedParams) {
+                $capturedParams = $request->data();
+
+                return Http::response([
+                    'features' => [
+                        [
+                            'geometry' => ['coordinates' => [112.794445, -7.282356]],
+                            'properties' => [
+                                'osm_id' => 9201,
+                                'osm_type' => 'W',
+                                'osm_key' => 'amenity',
+                                'osm_value' => 'university',
+                                'name' => 'Institut Teknologi Sepuluh Nopember (ITS)',
+                                'street' => 'Jalan Raya ITS',
+                                'locality' => 'Keputih',
+                                'district' => 'Sukolilo',
+                                'city' => 'Surabaya',
+                                'state' => 'Jawa Timur',
+                                'country' => 'Indonesia',
+                            ],
+                        ],
+                    ],
+                ], 200);
+            },
+            'https://nominatim.openstreetmap.org/search*' => Http::response([], 200),
+        ]);
+
+        $response = $this->getJson('/api/geocoding/search?q=' . urlencode('universitas terdekat') . '&lat=-7.285&lng=112.78');
+
+        $response->assertOk()
+            ->assertJsonPath('data.0.poi_name', 'Institut Teknologi Sepuluh Nopember (ITS)')
+            ->assertJsonPath('data.0.category', 'KAMPUS / PENDIDIKAN');
+        $this->assertSame('0.6', (string) ($capturedParams['location_bias_scale'] ?? ''));
+        $this->assertSame('amenity:university', (string) ($capturedParams['osm_tag'] ?? ''));
+    }
+
+    public function test_search_tolerates_minor_typos_and_exposes_alternatives_when_exact_miss(): void
+    {
+        Http::fake([
+            'https://photon.komoot.io/api*' => function ($request) {
+                $q = strtolower((string) ($request->data()['q'] ?? ''));
+                if (str_contains($q, 'semolowrau') || str_contains($q, 'semolowaru')) {
+                    return Http::response([
+                        'features' => [
+                            [
+                                'geometry' => ['coordinates' => [112.767, -7.298]],
+                                'properties' => [
+                                    'osm_id' => 9301,
+                                    'osm_type' => 'W',
+                                    'type' => 'street',
+                                    'name' => 'Jalan Semolowaru',
+                                    'district' => 'Sukolilo',
+                                    'city' => 'Surabaya',
+                                    'state' => 'Jawa Timur',
+                                    'country' => 'Indonesia',
+                                ],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                return Http::response([
+                    'features' => [
+                        [
+                            'geometry' => ['coordinates' => [112.752, -7.257]],
+                            'properties' => [
+                                'osm_id' => 9302,
+                                'osm_type' => 'W',
+                                'type' => 'street',
+                                'name' => 'Jalan Pahlawan',
+                                'city' => 'Surabaya',
+                                'state' => 'Jawa Timur',
+                                'country' => 'Indonesia',
+                            ],
+                        ],
+                    ],
+                ], 200);
+            },
+            'https://nominatim.openstreetmap.org/search*' => Http::response([], 200),
+        ]);
+
+        // Typo toleration without city name ("Semolowrau" vs "Jalan Semolowaru")
+        $typoResp = $this->getJson('/api/geocoding/search?q=' . urlencode('Jalan Semolowrau'));
+        $typoResp->assertOk()
+            ->assertJsonPath('data.0.street_name', 'Jalan Semolowaru');
+
+        // Unmatched query yields empty strict results while still exposing alternatives key
+        $missResp = $this->getJson('/api/geocoding/search?q=' . urlencode('Gang Tidak Pernah Ada 999'));
+        $missResp->assertOk()
+            ->assertJsonStructure(['success', 'data', 'alternatives', 'source', 'normalized_query']);
+    }
 }

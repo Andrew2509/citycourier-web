@@ -62,6 +62,9 @@ class SettingController extends Controller
         $gatewayResolver = app(GatewayCredentialsResolver::class);
         $xenditRaw = $gatewayResolver->xendit();
         $xendit = [
+            'environment' => $xenditRaw['environment'],
+            'environment_mismatch' => $xenditRaw['environment_mismatch'],
+            'environment_mismatch_message' => $xenditRaw['environment_mismatch_message'],
             'base_url' => $xenditRaw['base_url'],
             'public_key' => $xenditRaw['public_key'],
             'configured' => $xenditRaw['configured'],
@@ -988,6 +991,7 @@ class SettingController extends Controller
     public function updateXendit(Request $request, GatewayCredentialsResolver $resolver)
     {
         $validated = $request->validate([
+            'xendit_environment' => ['nullable', 'in:sandbox,production'],
             'xendit_base_url' => ['required', 'url', 'max:255'],
             'xendit_public_key' => ['nullable', 'string', 'max:255'],
             'xendit_secret_key' => ['nullable', 'string', 'min:10', 'max:255'],
@@ -996,8 +1000,35 @@ class SettingController extends Controller
             'activate_xendit' => ['nullable', 'boolean'],
         ]);
 
+        $incomingSecret = trim((string) ($validated['xendit_secret_key'] ?? ''));
+        $chosenEnv = $validated['xendit_environment'] ?? null;
+        if ($chosenEnv !== null && $incomingSecret !== '') {
+            if ($chosenEnv === 'production' && str_starts_with($incomingSecret, 'xnd_development_')) {
+                return redirect()->back()->withInput()->with('error', 'Environment Production tidak boleh memakai Sandbox Secret Key (xnd_development_).');
+            }
+            if ($chosenEnv === 'sandbox' && str_starts_with($incomingSecret, 'xnd_production_')) {
+                return redirect()->back()->withInput()->with('error', 'Environment Sandbox tidak boleh memakai Production Secret Key (xnd_production_).');
+            }
+        }
+
+        if ($chosenEnv === null && $incomingSecret !== '') {
+            if (str_starts_with($incomingSecret, 'xnd_production_')) {
+                $chosenEnv = 'production';
+            } elseif (str_starts_with($incomingSecret, 'xnd_development_')) {
+                $chosenEnv = 'sandbox';
+            }
+        }
+
         Setting::set('xendit_base_url', rtrim($validated['xendit_base_url'], '/'), 'xendit');
         Setting::set('xendit_public_key', trim((string) ($validated['xendit_public_key'] ?? '')), 'xendit');
+
+        if ($chosenEnv !== null) {
+            Setting::set('xendit_environment', $chosenEnv, 'xendit');
+            $currentMode = (string) (Setting::get('payment_wallet_mode') ?: config('payment_wallet.mode', 'sandbox'));
+            if ($currentMode !== 'demo') {
+                Setting::set('payment_wallet_mode', $chosenEnv, 'finance');
+            }
+        }
 
         if ($request->boolean('clear_xendit_secrets')) {
             Setting::set('xendit_secret_key', '', 'xendit');
@@ -1017,7 +1048,7 @@ class SettingController extends Controller
         }
 
         $xendit = $resolver->xendit();
-        $mode = (string) (Setting::get('payment_wallet_mode') ?: config('payment_wallet.mode', 'sandbox'));
+        $mode = $xendit['environment'];
         $resolver->syncProviderConfigRecord(
             'xendit',
             'Xendit Payment & Payouts',
@@ -1026,14 +1057,16 @@ class SettingController extends Controller
             true,
             true,
             [
+                'environment' => $xendit['environment'],
                 'base_url' => $xendit['base_url'],
                 'has_public_key' => $xendit['public_key'] !== '',
                 'has_secret_key' => $xendit['configured'],
                 'has_callback_token' => $xendit['has_callback_token'],
+                'source' => $xendit['source'],
             ]
         );
 
-        return redirect()->back()->with('success', 'Konfigurasi API Xendit berhasil disimpan terenkripsi ke database.');
+        return redirect()->back()->with('success', 'Konfigurasi & kredensial Xendit berhasil disimpan terenkripsi ke database.');
     }
 
     public function testXendit(Request $request, GatewayCredentialsResolver $resolver)

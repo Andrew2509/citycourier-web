@@ -99,10 +99,11 @@ return [
     |--------------------------------------------------------------------------
     */
     'xendit' => [
+        'environment' => env('XENDIT_ENVIRONMENT', env('PAYMENT_WALLET_MODE', 'sandbox')),
         'base_url' => env('XENDIT_BASE_URL', 'https://api.xendit.co'),
         'secret_key' => env('XENDIT_SECRET_KEY', ''),
         'public_key' => env('XENDIT_PUBLIC_KEY', ''),
-        'callback_token' => env('XENDIT_WEBHOOK_CALLBACK_TOKEN', ''),
+        'callback_token' => env('XENDIT_WEBHOOK_CALLBACK_TOKEN', env('XENDIT_CALLBACK_TOKEN', '')),
         'timeout_seconds' => (int) env('XENDIT_TIMEOUT_SECONDS', 30),
         'api_version' => env('XENDIT_API_VERSION', '2024-11-11'),
         'sync_payout_channels' => (bool) env('XENDIT_SYNC_PAYOUT_CHANNELS', false),

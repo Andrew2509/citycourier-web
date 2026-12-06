@@ -258,8 +258,11 @@
                             @else
                                 <span class="badge badge-amber">Belum Diisi</span>
                             @endif
-                            <span class="badge {{ ($xendit['is_sandbox'] ?? true) ? 'badge-indigo' : 'badge-green' }}">
-                                {{ ($xendit['is_sandbox'] ?? true) ? 'SANDBOX' : 'PRODUCTION' }}
+                            <span class="badge {{ ($xendit['environment'] ?? 'sandbox') === 'sandbox' ? 'badge-indigo' : 'badge-green' }}">
+                                {{ strtoupper((string) ($xendit['environment'] ?? 'sandbox')) }}
+                            </span>
+                            <span class="badge badge-gray">
+                                DB: {{ strtoupper((string) ($xendit['source'] ?? 'none')) }}
                             </span>
                         </div>
                     </div>
@@ -267,8 +270,14 @@
 
                 <div class="card-body space-y-3">
                     <p class="text-xs text-slate-500 leading-relaxed">
-                        Masukkan API key Xendit langsung di sini tanpa perlu mengedit file <code class="font-mono">.env</code>. Secret Key dan Callback Token dienkripsi otomatis di database.
+                        Semua pengaturan Xendit (Environment, Base URL, Public Key, Secret Key, dan Callback Token) disimpan terenkripsi di <strong>Database Admin</strong> sebagai sumber utama tanpa perlu mengedit <code class="font-mono">.env</code>.
                     </p>
+
+                    @if(!empty($xendit['environment_mismatch']))
+                        <div class="rounded-md border border-red-200 bg-red-50 p-2.5 text-xs text-red-700">
+                            <strong>Peringatan Environment:</strong> {{ $xendit['environment_mismatch_message'] }}
+                        </div>
+                    @endif
 
                     <div class="rounded-md bg-slate-50 p-2.5 text-[11px] text-slate-600 space-y-1 font-mono border border-slate-200">
                         <div>Webhook Payment: <span class="text-slate-900 select-all">{{ $xendit['payment_webhook_url'] ?? url('/api/v1/webhooks/xendit/payment') }}</span></div>
@@ -277,7 +286,14 @@
 
                     <form method="POST" action="{{ route('admin.settings.xendit.update') }}" id="xenditForm" class="space-y-3 pt-1">
                         @csrf
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div>
+                                <label class="form-label text-xs">Environment (DB)</label>
+                                <select name="xendit_environment" class="form-select text-xs">
+                                    <option value="sandbox" {{ ($xendit['environment'] ?? 'sandbox') === 'sandbox' ? 'selected' : '' }}>Sandbox (Test / Development)</option>
+                                    <option value="production" {{ ($xendit['environment'] ?? 'sandbox') === 'production' ? 'selected' : '' }}>Production (Live)</option>
+                                </select>
+                            </div>
                             <div>
                                 <label class="form-label text-xs">API Base URL</label>
                                 <input type="url"

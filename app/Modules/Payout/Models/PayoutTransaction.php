@@ -90,6 +90,37 @@ class PayoutTransaction extends Model
         $this->status_history = $history;
     }
 
+    public function requiresAction(): bool
+    {
+        return (bool) (($this->metadata['requires_action'] ?? false) || $this->failure_code === 'REQUIRES_ACTION');
+    }
+
+    public function statusLabel(): string
+    {
+        return match ($this->status) {
+            'completed' => 'Berhasil',
+            'failed' => 'Gagal',
+            'reversed' => 'Reversed',
+            'processing' => $this->requiresAction() ? 'Butuh Tindakan' : 'Sedang Diproses',
+            default => 'Menunggu',
+        };
+    }
+
+    public function needsAdminAttention(): bool
+    {
+        if (! in_array($this->status, ['pending', 'processing'], true)) {
+            return false;
+        }
+
+        if ($this->requiresAction() || $this->failure_code === 'PROVIDER_TIMEOUT') {
+            return true;
+        }
+
+        $refTime = $this->submitted_at ?? $this->created_at;
+
+        return $refTime !== null && $refTime->lte(now()->subMinutes(5));
+    }
+
     public function toApiArray(): array
     {
         return [
@@ -107,7 +138,12 @@ class PayoutTransaction extends Model
             'fee' => (int) $this->fee,
             'net_amount' => (int) $this->net_amount,
             'status' => $this->status,
+            'status_code' => strtoupper((string) $this->status),
+            'status_label' => $this->statusLabel(),
+            'requires_action' => $this->requiresAction(),
             'provider_reference' => $this->provider_reference,
+            'xendit_reference_id' => $this->provider_reference,
+            'estimated_arrival_time' => $this->metadata['estimated_arrival_time'] ?? null,
             'failure_code' => $this->failure_code,
             'failure_reason' => $this->failure_reason,
             'retry_count' => (int) $this->retry_count,

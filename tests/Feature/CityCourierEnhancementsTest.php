@@ -683,6 +683,106 @@ class CityCourierEnhancementsTest extends TestCase
         $this->assertCount(0, $emptyRes->json('data.earnings_history'));
     }
 
+    public function test_courier_earnings_report_supports_yearly_calendar_days_and_enriched_order_details(): void
+    {
+        $courier = $this->makeCourier('Kurir Tahunan');
+        $wallet = Wallet::create([
+            'user_id' => $courier->user_id,
+            'courier_id' => $courier->id,
+            'wallet_type' => 'courier',
+            'status' => 'active',
+            'available_balance' => 63000,
+            'pending_balance' => 0,
+            'reserved_balance' => 0,
+            'currency' => 'IDR',
+        ]);
+
+        $now = Carbon::now('Asia/Jakarta');
+        $yesterday = $now->copy()->subDay();
+
+        $orderToday = Order::create([
+            'order_number' => 'CC-DETAIL-01',
+            'courier_id' => $courier->id,
+            'customer_name' => 'Daniel Pratama',
+            'pickup_contact_name' => 'Daniel Pratama',
+            'customer_phone' => '0811111111',
+            'pickup_address' => 'Jl. Ngagel Jaya No. 45, Surabaya',
+            'delivery_address' => 'Jl. Bratang Gede No. 27, Surabaya',
+            'price' => 20000,
+            'status' => 'delivered',
+            'delivered_at' => $now->copy()->subMinutes(15),
+        ]);
+
+        CourierEarning::create([
+            'reference' => 'TRX-DETAIL-01',
+            'courier_id' => $courier->id,
+            'wallet_id' => $wallet->id,
+            'order_id' => $orderToday->id,
+            'gross_amount' => 20000,
+            'commission_rate' => 10.0,
+            'commission_amount' => 2000,
+            'net_amount' => 18000,
+            'status' => 'available',
+            'earned_at' => $now->copy()->subMinutes(15),
+        ]);
+
+        if ($yesterday->year === $now->year) {
+            $orderYesterday = Order::create([
+                'order_number' => 'CC-DETAIL-02',
+                'courier_id' => $courier->id,
+                'customer_name' => 'Siti Aminah',
+                'customer_phone' => '0822222222',
+                'pickup_address' => 'Jl. Dharmahusada No. 10',
+                'delivery_address' => 'Jl. Gubeng No. 5',
+                'price' => 10000,
+                'status' => 'delivered',
+                'delivered_at' => $yesterday,
+            ]);
+
+            CourierEarning::create([
+                'reference' => 'TRX-DETAIL-02',
+                'courier_id' => $courier->id,
+                'wallet_id' => $wallet->id,
+                'order_id' => $orderYesterday->id,
+                'gross_amount' => 10000,
+                'commission_rate' => 10.0,
+                'commission_amount' => 1000,
+                'net_amount' => 9000,
+                'status' => 'available',
+                'earned_at' => $yesterday,
+            ]);
+        }
+
+        Sanctum::actingAs($courier->user);
+
+        // 1. Period = today: hourly chart (24 slots), enriched detail, & yesterday comparison
+        $todayRes = $this->getJson('/api/v1/courier/wallet/earnings-report?period=today')->assertOk();
+        $todayRes->assertJsonPath('data.period.type', 'today');
+        $this->assertCount(24, $todayRes->json('data.chart'));
+        $todayRes->assertJsonPath('data.earnings_history.0.sender_name', 'Daniel Pratama');
+        $todayRes->assertJsonPath('data.earnings_history.0.pickup_address', 'Jl. Ngagel Jaya No. 45, Surabaya');
+        $todayRes->assertJsonPath('data.earnings_history.0.delivery_address', 'Jl. Bratang Gede No. 27, Surabaya');
+        $todayRes->assertJsonPath('data.earnings_history.0.gross_amount', 20000);
+        $todayRes->assertJsonPath('data.earnings_history.0.commission_amount', 2000);
+        $todayRes->assertJsonPath('data.earnings_history.0.net_amount', 18000);
+        $todayRes->assertJsonPath('data.calendar_days.'.$now->toDateString().'.net_amount', 18000);
+
+        if ($yesterday->year === $now->year) {
+            $todayRes->assertJsonPath('data.summary.comparison_percent', 100);
+            $todayRes->assertJsonPath('data.summary.comparison_label', 'dari kemarin');
+        }
+
+        // 2. Period = month: daily chart per date in month
+        $monthRes = $this->getJson('/api/v1/courier/wallet/earnings-report?period=month')->assertOk();
+        $this->assertCount($now->daysInMonth, $monthRes->json('data.chart'));
+
+        // 3. Period = year: 12 monthly buckets & monthly_breakdown
+        $yearRes = $this->getJson('/api/v1/courier/wallet/earnings-report?period=year')->assertOk();
+        $yearRes->assertJsonPath('data.period.type', 'year');
+        $this->assertCount(12, $yearRes->json('data.chart'));
+        $this->assertNotEmpty($yearRes->json('data.monthly_breakdown'));
+    }
+
     // ════════════════════════════════════════════════════════════════
     // D. PENGUJIAN REVIEW DAN RATING COURIER (7 SKENARIO)
     // ════════════════════════════════════════════════════════════════

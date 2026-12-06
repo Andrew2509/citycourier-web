@@ -314,8 +314,30 @@ class WalletService
             ->limit(300)
             ->get();
 
+        $orderIds = $ledgerEntries->pluck('order_id')->filter()->unique()->values()->all();
+        $ordersById = collect();
+        $earningsByOrderId = collect();
+        if (!empty($orderIds)) {
+            if (Schema::hasTable('orders')) {
+                $orderQuery = \App\Models\Order::whereIn('id', $orderIds);
+                if (Schema::hasTable('shipments')) {
+                    $orderQuery->with('shipment');
+                }
+                $ordersById = $orderQuery->get()->keyBy('id');
+            }
+            if (Schema::hasTable('courier_earnings')) {
+                $earningsByOrderId = \App\Modules\Earnings\Models\CourierEarning::whereIn('order_id', $orderIds)
+                    ->get()
+                    ->keyBy('order_id');
+            }
+        }
+
         foreach ($ledgerEntries as $entry) {
-            $items->push($this->normalizeLedgerEntry($entry));
+            $items->push($this->normalizeLedgerEntry(
+                $entry,
+                $entry->order_id ? $ordersById->get($entry->order_id) : null,
+                $entry->order_id ? $earningsByOrderId->get($entry->order_id) : null,
+            ));
         }
 
         // 2. Penarikan legacy (`withdrawals`).
@@ -471,10 +493,13 @@ class WalletService
     }
 
     /**
-     * Normalisasi satu baris ledger menjadi bentuk riwayat aplikasi.
+     * Normalisasi satu baris ledger menjadi bentuk riwayat aplikasi (WIB / Asia/Jakarta).
      */
-    private function normalizeLedgerEntry(WalletTransaction $entry): array
-    {
+    private function normalizeLedgerEntry(
+        WalletTransaction $entry,
+        ?\App\Models\Order $order = null,
+        ?\App\Modules\Earnings\Models\CourierEarning $earning = null
+    ): array {
         $amount = (float) $entry->amount;
 
         $kind = match ($entry->type) {
@@ -497,27 +522,43 @@ class WalletService
             default    => 'success',
         };
 
-        $createdAt = $entry->created_at;
+        $createdAt = $entry->created_at?->copy()->timezone('Asia/Jakarta');
+        $grossAmount = $earning?->gross_amount ?? ($order ? (int) round((float) $order->price) : null);
+        $commissionRate = $earning?->commission_rate;
+        $commissionAmount = $earning?->commission_amount;
+        $senderName = $order?->shipment?->sender_name ?? $order?->pickup_contact_name ?? $order?->customer_name;
+        $receiverName = $order?->shipment?->receiver_name ?? $order?->receiver_name;
+        $pickupAddress = $order?->pickup_address ?? $order?->shipment?->sender_address;
+        $deliveryAddress = $order?->delivery_address ?? $order?->shipment?->receiver_address;
 
         return [
-            'id'             => 'tx-' . $entry->id,
-            'kind'           => $kind,
-            'title'          => $title,
-            'description'    => $entry->description,
-            'amount'         => $amount,
-            'fee'            => (float) $entry->fee,
-            'net_amount'     => (float) $entry->net_amount,
-            'status'         => $status,
-            'status_label'   => $this->statusLabel($status),
-            'reference'      => $entry->reference,
-            'destination'    => null,
-            'provider'       => null,
-            'order_id'       => $entry->order_id,
-            'withdrawal_id'  => null,
-            'created_at'     => $createdAt?->toIso8601String(),
-            'date'           => $createdAt?->format('d M Y'),
-            'date_label'     => $createdAt?->format('Y-m-d'),
-            'time'           => $createdAt?->format('H:i'),
+            'id'               => 'tx-' . $entry->id,
+            'kind'             => $kind,
+            'title'            => $title,
+            'description'      => $entry->description,
+            'amount'           => $amount,
+            'fee'              => (float) $entry->fee,
+            'net_amount'       => (float) $entry->net_amount,
+            'gross_amount'     => $grossAmount,
+            'commission_rate'  => $commissionRate,
+            'commission_amount' => $commissionAmount,
+            'status'           => $status,
+            'status_label'     => $this->statusLabel($status),
+            'reference'        => $entry->reference,
+            'destination'      => null,
+            'provider'         => null,
+            'order_id'         => $entry->order_id,
+            'order_number'     => $order?->order_number,
+            'tracking_number'  => $order?->tracking_number,
+            'sender_name'      => $senderName,
+            'receiver_name'    => $receiverName,
+            'pickup_address'   => $pickupAddress,
+            'delivery_address' => $deliveryAddress,
+            'withdrawal_id'    => null,
+            'created_at'       => $createdAt?->toIso8601String(),
+            'date'             => $createdAt?->format('d M Y'),
+            'date_label'       => $createdAt?->format('Y-m-d'),
+            'time'             => $createdAt?->format('H:i'),
         ];
     }
 
@@ -645,7 +686,9 @@ class WalletService
 
         return match ($this->normalizeWithdrawalStatus((string) $payout->status)) {
             'success'    => ['Penarikan berhasil', 'Penarikan ' . $amount . ' sudah dikirim ke ' . $channel . ' (' . $dest . ').', 'success'],
-            'processing' => ['Penarikan sedang diproses', 'Penarikan ' . $amount . ' ke ' . $channel . ' (' . $dest . ') sedang diproses.', 'info'],
+            'processing' => $payout->requiresAction()
+                ? ['Penarikan butuh tindakan', 'Penarikan ' . $amount . ' ke ' . $channel . ' (' . $dest . ') memerlukan tindakan di kanal pembayaran.', 'warning']
+                : ['Penarikan sedang diproses', 'Penarikan ' . $amount . ' ke ' . $channel . ' (' . $dest . ') sedang diproses.', 'info'],
             'failed'     => ['Penarikan gagal', 'Penarikan ' . $amount . ' gagal: ' . ($payout->failure_reason ?: 'ditolak provider') . '. Saldo dikembalikan.', 'error'],
             'cancelled'  => ['Penarikan dibatalkan', 'Penarikan ' . $amount . ' dibatalkan. Saldo kembali ke dompet Anda.', 'warning'],
             default      => ['Penarikan diajukan', 'Permintaan penarikan ' . $amount . ' ke ' . $channel . ' (' . $dest . ') menunggu diproses.', 'info'],

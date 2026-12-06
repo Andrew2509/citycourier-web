@@ -163,6 +163,7 @@ class GeocodingController extends Controller
         return response()->json([
             'success' => true,
             'data' => $result['data'],
+            'alternatives' => $result['alternatives'] ?? [],
             'source' => $result['source'],
             'normalized_query' => $result['normalized_query'],
         ]);

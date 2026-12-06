@@ -18,13 +18,48 @@ class GatewayCredentialsResolver
         $secretKey = $this->readSecret('xendit_secret_key', (string) config('payment_wallet.xendit.secret_key', ''));
         $callbackToken = $this->readSecret('xendit_callback_token', (string) config('payment_wallet.xendit.callback_token', ''));
 
+        $walletMode = strtolower(trim((string) $this->readPlain('payment_wallet_mode', (string) config('payment_wallet.mode', 'sandbox'))));
+        $envSetting = strtolower(trim((string) $this->readPlain('xendit_environment', (string) config('payment_wallet.xendit.environment', $walletMode))));
         $configured = trim($secretKey) !== '';
-        $isSandbox = $configured
-            ? str_starts_with($secretKey, 'xnd_development_')
-            : ((string) $this->readPlain('payment_wallet_mode', (string) config('payment_wallet.mode', 'sandbox')) !== 'production');
+
+        $keyEnv = 'unknown';
+        if (str_starts_with(trim($secretKey), 'xnd_development_')) {
+            $keyEnv = 'sandbox';
+        } elseif (str_starts_with(trim($secretKey), 'xnd_production_')) {
+            $keyEnv = 'production';
+        }
+
+        $hasDbEnv = $this->hasDbSetting('xendit_environment');
+        $hasDbCredentials = $this->hasDbSetting('xendit_secret_key')
+            || $this->hasDbSetting('xendit_callback_token')
+            || $hasDbEnv;
+
+        $targetEnvironment = $walletMode === 'production' || $envSetting === 'production'
+            ? 'production'
+            : 'sandbox';
+
+        $environmentMismatch = false;
+        $mismatchMessage = null;
+        if ($configured && $keyEnv !== 'unknown') {
+            if ($targetEnvironment === 'production' && $keyEnv !== 'production') {
+                $environmentMismatch = true;
+                $mismatchMessage = 'Konfigurasi Xendit tidak valid: sandbox secret key (xnd_development_) tidak boleh digunakan pada environment production.';
+            } elseif ($targetEnvironment === 'sandbox' && $keyEnv === 'production' && $walletMode !== 'demo') {
+                $environmentMismatch = true;
+                $mismatchMessage = 'Konfigurasi Xendit tidak valid: production secret key (xnd_production_) tidak boleh digunakan pada environment sandbox.';
+            }
+        }
+
+        $isSandbox = $configured && $keyEnv !== 'unknown'
+            ? ($keyEnv === 'sandbox')
+            : ($targetEnvironment !== 'production');
 
         return [
             'enabled' => $this->isEnabled('xendit', true),
+            'environment' => $targetEnvironment,
+            'key_environment' => $keyEnv,
+            'environment_mismatch' => $environmentMismatch,
+            'environment_mismatch_message' => $mismatchMessage,
             'base_url' => rtrim($baseUrl ?: 'https://api.xendit.co', '/'),
             'public_key' => trim($publicKey),
             'secret_key' => trim($secretKey),
@@ -36,7 +71,7 @@ class GatewayCredentialsResolver
             'is_sandbox' => $isSandbox,
             'secret_masked' => $this->maskSecret($secretKey),
             'callback_masked' => $this->maskSecret($callbackToken),
-            'source' => $this->hasDbSetting('xendit_secret_key') ? 'database' : ($configured ? 'env' : 'none'),
+            'source' => $hasDbCredentials ? 'database' : ($configured ? 'env' : 'none'),
         ];
     }
 

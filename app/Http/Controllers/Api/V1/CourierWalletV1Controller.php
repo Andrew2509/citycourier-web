@@ -226,7 +226,7 @@ class CourierWalletV1Controller extends Controller
         }
 
         $validated = $request->validate([
-            'period' => ['nullable', 'string', 'in:today,week,month,custom'],
+            'period' => ['nullable', 'string', 'in:today,week,month,year,custom'],
             'start_date' => ['nullable', 'date'],
             'end_date' => ['nullable', 'date'],
         ]);
@@ -355,7 +355,7 @@ class CourierWalletV1Controller extends Controller
             $title = match ($p->status) {
                 'completed' => 'Payout Berhasil Dikirim',
                 'failed', 'reversed' => 'Payout Gagal (Dana Dikembalikan)',
-                'processing' => 'Payout Sedang Diproses',
+                'processing' => $p->requiresAction() ? 'Payout Butuh Tindakan' : 'Payout Sedang Diproses',
                 default => 'Payout Otomatis Dijadwalkan',
             };
 
@@ -540,10 +540,20 @@ class CourierWalletV1Controller extends Controller
                 $idempotencyKey
             );
 
+            $payoutModel = $result['payout'];
+            $message = match ($payoutModel->status) {
+                'completed' => 'Penarikan saldo berhasil dicairkan melalui penyedia pembayaran.',
+                'failed', 'reversed' => 'Penarikan saldo gagal diproses dan dana telah dikembalikan ke saldo tersedia.',
+                'processing' => $payoutModel->requiresAction()
+                    ? 'Permintaan penarikan dikirim ke Xendit, namun membutuhkan tindakan lanjutan.'
+                    : 'Permintaan penarikan dikirim ke Xendit dan sedang diproses secara otomatis.',
+                default => 'Permintaan penarikan saldo kurir berhasil diajukan.',
+            };
+
             return response()->json([
                 'success' => true,
-                'message' => 'Permintaan penarikan saldo kurir berhasil diajukan.',
-                'data' => array_merge($result['payout']->toApiArray(), [
+                'message' => $message,
+                'data' => array_merge($payoutModel->toApiArray(), [
                     'idempotent_replay' => $result['idempotent_replay'],
                 ]),
             ], $result['idempotent_replay'] ? 200 : 201);

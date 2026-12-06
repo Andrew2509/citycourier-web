@@ -40,11 +40,14 @@ class GeocodingGatewayService
         $limit = max(1, min($limit, 15));
         $normalized = $this->normalizer->normalize($rawQuery);
         $variants = $this->normalizer->buildSearchVariants($rawQuery);
+        $categoryIntent = $this->normalizer->detectCategoryIntent($rawQuery);
+        $prefersNearby = $this->normalizer->prefersNearby($rawQuery);
 
         if ($normalized === '' || empty($variants)) {
             return [
                 'success' => true,
                 'data' => [],
+                'alternatives' => [],
                 'source' => null,
                 'normalized_query' => '',
                 'network_error' => false,
@@ -54,28 +57,31 @@ class GeocodingGatewayService
         $biasLatKey = $lat !== null ? (string) round($lat, 3) : 'none';
         $biasLngKey = $lng !== null ? (string) round($lng, 3) : 'none';
         $mode = $autocomplete ? 'auto' : 'search';
-        $cacheKey = 'geo_v2_' . md5("{$mode}|{$normalized}|{$biasLatKey}|{$biasLngKey}|{$limit}");
+        $cacheKey = 'geo_v3_' . md5("{$mode}|{$normalized}|{$biasLatKey}|{$biasLngKey}|{$limit}");
 
         $cached = Cache::get($cacheKey);
         if (is_array($cached)) {
             return [
                 'success' => true,
                 'data' => $cached['data'] ?? [],
+                'alternatives' => $cached['alternatives'] ?? [],
                 'source' => 'cache',
                 'normalized_query' => $normalized,
                 'network_error' => false,
             ];
         }
 
-        $fetchLimit = min(12, max($limit * 2, 8));
+        $fetchLimit = min(14, max($limit * 2, 10));
         $candidates = [];
         $sourcesUsed = [];
         $hadSuccessResponse = false;
         $hadFailure = false;
+        $biasScale = $prefersNearby ? '0.6' : '0.35';
+        $osmTags = $categoryIntent['osm_tags'] ?? [];
 
-        // 1) Photon (utama untuk autocomplete cepat & toleran prefix)
+        // 1) Photon (utama untuk autocomplete cepat, nama tempat, dan dukungan osm_tag kategori)
         foreach (array_slice($variants, 0, 2) as $variant) {
-            $photon = $this->photonSearch($variant, $fetchLimit, $lat, $lng);
+            $photon = $this->photonSearch($variant, $fetchLimit, $lat, $lng, $biasScale, $osmTags);
             if ($photon['ok']) {
                 $hadSuccessResponse = true;
                 if (!empty($photon['items'])) {
@@ -95,7 +101,7 @@ class GeocodingGatewayService
         $needsFallbackOrEnrichment = count($rankedSoFar) < min(3, $limit)
             || ($this->normalizer->isStreetOrDetailedQuery($rawQuery) && !$hasStreetHit);
 
-        // 2) Nominatim (detail jalan kecil, gang, nomor rumah, wilayah administratif lengkap)
+        // 2) Nominatim (detail jalan kecil, gang, kantor, sekolah, RS, wilayah administratif lengkap)
         if ($needsFallbackOrEnrichment || !$autocomplete) {
             $variantsToTry = empty($rankedSoFar) ? $variants : [reset($variants)];
             foreach ($variantsToTry as $variant) {
@@ -110,6 +116,17 @@ class GeocodingGatewayService
                 } else {
                     $hadFailure = true;
                     break;
+                }
+            }
+
+            // Fallback sinonim kategori jika pencarian kategori masih kosong (mis. "minimarket terdekat" -> Alfamart/Indomaret)
+            if (empty($candidates) && $categoryIntent !== null && !empty($categoryIntent['synonym_queries'])) {
+                $synonymQuery = $categoryIntent['synonym_queries'][0];
+                $photonSyn = $this->photonSearch($synonymQuery, $fetchLimit, $lat, $lng, $biasScale, $osmTags);
+                if ($photonSyn['ok'] && !empty($photonSyn['items'])) {
+                    $hadSuccessResponse = true;
+                    $candidates = array_merge($candidates, $photonSyn['items']);
+                    $sourcesUsed['photon_category'] = true;
                 }
             }
         }
@@ -136,12 +153,15 @@ class GeocodingGatewayService
         }
 
         $merged = $this->normalizer->deduplicateAndEnrich($candidates);
-        $ranked = $this->normalizer->filterAndRank($merged, $rawQuery, $lat, $lng, $limit);
+        $bundle = $this->normalizer->filterAndRankWithAlternatives($merged, $rawQuery, $lat, $lng, $limit);
+        $ranked = $bundle['results'];
+        $alternatives = $bundle['alternatives'];
 
         if (!$hadSuccessResponse && $hadFailure) {
             return [
                 'success' => false,
                 'data' => [],
+                'alternatives' => [],
                 'source' => null,
                 'normalized_query' => $normalized,
                 'network_error' => true,
@@ -150,9 +170,10 @@ class GeocodingGatewayService
 
         $sourceLabel = !empty($sourcesUsed) ? implode('+', array_keys($sourcesUsed)) : null;
 
-        if (!empty($ranked)) {
+        if (!empty($ranked) || !empty($alternatives)) {
             Cache::put($cacheKey, [
                 'data' => $ranked,
+                'alternatives' => $alternatives,
                 'source' => $sourceLabel,
             ], self::SEARCH_CACHE_TTL);
         }
@@ -160,6 +181,7 @@ class GeocodingGatewayService
         return [
             'success' => true,
             'data' => $ranked,
+            'alternatives' => $alternatives,
             'source' => $sourceLabel,
             'normalized_query' => $normalized,
             'network_error' => false,
@@ -340,10 +362,17 @@ class GeocodingGatewayService
     // ── Provider Requests ────────────────────────────────────────
 
     /**
+     * @param  array<int, string>  $osmTags
      * @return array{ok: bool, items: array<int, array<string, mixed>>}
      */
-    private function photonSearch(string $query, int $limit, ?float $lat, ?float $lng): array
-    {
+    private function photonSearch(
+        string $query,
+        int $limit,
+        ?float $lat,
+        ?float $lng,
+        string $biasScale = '0.35',
+        array $osmTags = []
+    ): array {
         try {
             $params = [
                 'q' => $query,
@@ -352,7 +381,12 @@ class GeocodingGatewayService
             if ($lat !== null && $lng !== null) {
                 $params['lat'] = (string) $lat;
                 $params['lon'] = (string) $lng;
-                $params['location_bias_scale'] = '0.35';
+                $params['location_bias_scale'] = $biasScale;
+            }
+
+            $queryString = http_build_query($params);
+            if (!empty($osmTags)) {
+                $queryString .= '&osm_tag=' . urlencode($osmTags[0]);
             }
 
             $response = Http::timeout($this->timeout())
@@ -360,7 +394,7 @@ class GeocodingGatewayService
                     'User-Agent' => $this->userAgent(),
                     'Accept' => 'application/json',
                 ])
-                ->get($this->photonBase() . '/api', $params);
+                ->get($this->photonBase() . '/api?' . $queryString);
 
             if ($response->successful()) {
                 $data = $response->json();
@@ -917,23 +951,35 @@ class GeocodingGatewayService
             return null;
         }
 
-        if (preg_match('/universitas|kampus|institut|sekolah|politeknik|untag|university|college|school/', $catHint)) {
-            return 'KAMPUS / INSTANSI';
+        if (preg_match('/universitas|kampus|institut|sekolah|politeknik|untag|university|college|school|\bsman?\b|\bsmkn?\b|\bsmpn?\b|\bsdn?\b/', $catHint)) {
+            return 'KAMPUS / PENDIDIKAN';
         }
-        if (preg_match('/hospital|rumah sakit|klinik|puskesmas|clinic/', $catHint)) {
+        if (preg_match('/hospital|rumah sakit|rsud|klinik|puskesmas|apotek|clinic|pharmacy|doctors/', $catHint)) {
             return 'KESEHATAN';
         }
-        if (preg_match('/mall|plaza|supermarket|market|pasar/', $catHint)) {
-            return 'PUSAT BELANJA';
+        if (preg_match('/government|townhall|courthouse|post_office|police|kantor kecamatan|kantor kelurahan|kantor desa|balai desa|kantor pos|polsek|polres|balaikota|pemkot|pemkab|kecamatan|kelurahan/', $catHint)) {
+            return 'PEMERINTAHAN & PUBLIK';
         }
-        if (preg_match('/office|commercial|gedung|kantor|menara|bank/', $catHint)) {
-            return 'KANTOR / BISNIS';
+        if (preg_match('/bus_station|station|aerodrome|ferry_terminal|bus_stop|terminal|stasiun|bandara|bandar udara|pelabuhan|halte/', $catHint)) {
+            return 'TRANSPORTASI';
         }
-        if (preg_match('/mosque|church|masjid|gereja|pura|vihara/', $catHint)) {
+        if (preg_match('/warehouse|industrial|gudang|kawasan industri|pabrik|ekspedisi|logistik/', $catHint)) {
+            return 'INDUSTRI & GUDANG';
+        }
+        if (preg_match('/mall|plaza|supermarket|convenience|market|pasar|alfamart|indomaret|minimarket|toko|shop/', $catHint)) {
+            return 'PERBELANJAAN & RETAIL';
+        }
+        if (preg_match('/restaurant|fast_food|cafe|restoran|rumah makan|warung|kafe/', $catHint)) {
+            return 'KULINER';
+        }
+        if (preg_match('/office|commercial|gedung|kantor|menara|\bbank\b|\batm\b/', $catHint)) {
+            return 'PERKANTORAN & BISNIS';
+        }
+        if (preg_match('/mosque|church|place_of_worship|masjid|gereja|pura|vihara/', $catHint)) {
             return 'TEMPAT IBADAH';
         }
-        if (preg_match('/hotel|apartemen|residence|wisma|perumahan/', $catHint)) {
-            return 'HUNIAN / PROPERTI';
+        if (preg_match('/hotel|apartemen|apartments|residence|wisma|perumahan|kompleks|residential/', $catHint)) {
+            return 'HUNIAN / PERUMAHAN';
         }
 
         return $poiName !== null ? 'TEMPAT / POI' : null;

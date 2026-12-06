@@ -191,6 +191,13 @@ class PayoutService
                 : $this->walletManager->getOrCreateCustomerWallet($user);
 
             $wallet = Wallet::where('id', $wallet->id)->lockForUpdate()->firstOrFail();
+
+            // Re-check idempotency_key inside the wallet lock to guarantee atomic duplicate protection
+            $concurrentDuplicate = PayoutTransaction::where('idempotency_key', $idempotencyKey)->first();
+            if ($concurrentDuplicate) {
+                return $concurrentDuplicate;
+            }
+
             $this->walletManager->assertNotFrozen($wallet);
 
             $balance = $this->walletManager->ensureBalanceProjection($wallet);
@@ -477,7 +484,12 @@ class PayoutService
         }
 
         $payout->provider_reference = $result['provider_reference'] ?? $payout->provider_reference;
-        $payout->metadata = array_merge($payout->metadata ?? [], ['provider_response' => $result['raw_payload'] ?? []]);
+        $payout->metadata = array_merge($payout->metadata ?? [], [
+            'provider_response' => $result['raw_payload'] ?? [],
+            'raw_status' => $result['raw_status'] ?? strtoupper((string) ($result['status'] ?? 'PROCESSING')),
+            'requires_action' => (bool) ($result['requires_action'] ?? false),
+            'estimated_arrival_time' => $result['estimated_arrival_time'] ?? null,
+        ]);
         $payout->save();
 
         $providerStatus = strtolower((string) ($result['status'] ?? 'processing'));
@@ -486,7 +498,15 @@ class PayoutService
             return $this->markPayoutSucceeded($payout, $payout->provider_reference);
         }
 
-        if (in_array($providerStatus, ['failed', 'reversed'], true)) {
+        if ($providerStatus === 'reversed') {
+            return $this->markPayoutReversed(
+                $payout,
+                (string) ($result['failure_code'] ?? 'PAYOUT_REVERSED'),
+                (string) ($result['failure_reason'] ?? 'Payout dibatalkan / reversed oleh penyedia pembayaran.')
+            );
+        }
+
+        if ($providerStatus === 'failed') {
             return $this->markPayoutFailedAndRelease(
                 $payout,
                 (string) ($result['failure_code'] ?? 'PROVIDER_REJECTED'),
@@ -494,12 +514,20 @@ class PayoutService
             );
         }
 
-        // Still processing (e.g. awaiting webhook or SIM_TIMEOUT)
-        if (! empty($result['failure_code'])) {
-            $payout->failure_code = (string) $result['failure_code'];
-            $payout->failure_reason = (string) ($result['failure_reason'] ?? null);
-            $payout->save();
+        // Still processing (e.g. ACCEPTED, PENDING, REQUIRES_ACTION, or SIM_TIMEOUT)
+        $rawStatus = (string) ($result['raw_status'] ?? strtoupper($providerStatus));
+        $requiresAction = (bool) ($result['requires_action'] ?? false);
+        if (! empty($result['failure_code']) || $requiresAction) {
+            $payout->failure_code = (string) ($result['failure_code'] ?? 'REQUIRES_ACTION');
+            $payout->failure_reason = (string) ($result['failure_reason'] ?? 'Payout membutuhkan tindakan lanjutan di Xendit.');
         }
+        $payout->appendStatusHistory(
+            'processing',
+            $requiresAction
+                ? "Provider status {$rawStatus}: membutuhkan tindakan lanjutan"
+                : "Submitted to {$payout->provider} ({$rawStatus}), awaiting confirmation"
+        );
+        $payout->save();
         $this->dispatchStatusCheckSafely($payout->id, 5);
 
         return $payout->fresh();
@@ -525,12 +553,33 @@ class PayoutService
         if ($status === 'completed') {
             return $this->markPayoutSucceeded($payout, $inquiry['provider_reference'] ?: $payout->provider_reference);
         }
-        if (in_array($status, ['failed', 'reversed'], true)) {
+        if ($status === 'reversed') {
+            return $this->markPayoutReversed(
+                $payout,
+                (string) ($inquiry['failure_code'] ?? 'PAYOUT_REVERSED'),
+                (string) ($inquiry['failure_reason'] ?? 'Verified reversed by provider status check.')
+            );
+        }
+        if ($status === 'failed') {
             return $this->markPayoutFailedAndRelease(
                 $payout,
                 (string) ($inquiry['failure_code'] ?? 'PAYOUT_FAILED'),
                 (string) ($inquiry['failure_reason'] ?? 'Verified failed by provider status check.')
             );
+        }
+
+        if ($status === 'processing') {
+            $payout->provider_reference = ($inquiry['provider_reference'] ?? '') ?: $payout->provider_reference;
+            $payout->metadata = array_merge($payout->metadata ?? [], [
+                'raw_status' => $inquiry['raw_status'] ?? 'PROCESSING',
+                'requires_action' => (bool) ($inquiry['requires_action'] ?? false),
+                'estimated_arrival_time' => $inquiry['estimated_arrival_time'] ?? ($payout->metadata['estimated_arrival_time'] ?? null),
+            ]);
+            if (! empty($inquiry['requires_action'])) {
+                $payout->failure_code = (string) ($inquiry['failure_code'] ?? 'REQUIRES_ACTION');
+                $payout->failure_reason = (string) ($inquiry['failure_reason'] ?? 'Payout membutuhkan tindakan lanjutan di Xendit.');
+            }
+            $payout->save();
         }
 
         return $payout->fresh();
@@ -552,6 +601,10 @@ class PayoutService
             $locked->completed_at = $now;
             $locked->failure_code = null;
             $locked->failure_reason = null;
+            $locked->metadata = array_merge($locked->metadata ?? [], [
+                'raw_status' => 'SUCCEEDED',
+                'requires_action' => false,
+            ]);
             $locked->appendStatusHistory('completed', 'Payout completed');
             $locked->save();
 
@@ -644,6 +697,84 @@ class PayoutService
                 $locked->id,
                 ['status' => 'processing'],
                 ['status' => 'failed', 'failure_code' => $failureCode, 'released_amount' => (int) $locked->amount]
+            );
+
+            return $locked->fresh();
+        });
+    }
+
+    public function markPayoutReversed(
+        PayoutTransaction $payout,
+        string $failureCode,
+        string $failureReason
+    ): PayoutTransaction {
+        return DB::transaction(function () use ($payout, $failureCode, $failureReason) {
+            $locked = PayoutTransaction::where('id', $payout->id)->lockForUpdate()->firstOrFail();
+            if (in_array($locked->status, ['failed', 'reversed'], true)) {
+                return $locked;
+            }
+
+            $previousStatus = $locked->status;
+            $locked->status = 'reversed';
+            $locked->failure_code = $failureCode;
+            $locked->failure_reason = $failureReason;
+            $locked->failed_at = now();
+            $locked->metadata = array_merge($locked->metadata ?? [], [
+                'raw_status' => 'REVERSED',
+                'requires_action' => false,
+            ]);
+            $locked->appendStatusHistory('reversed', $failureReason);
+            $locked->save();
+
+            $wallet = $locked->wallet()->firstOrFail();
+
+            if ($previousStatus === 'completed') {
+                $this->walletManager->creditAvailable(
+                    $wallet,
+                    (int) $locked->net_amount,
+                    \App\Modules\Ledger\Models\WalletLedgerEntry::ACCOUNT_SYSTEM_PAYOUT_CLEARING,
+                    'payout_reversal',
+                    $locked->reference.'-REVERSAL',
+                    'po-reversal-'.$locked->id,
+                    "Pengembalian dana payout reversed ({$failureReason})",
+                    PayoutTransaction::class,
+                    $locked->id,
+                    $locked->mode,
+                    ['payout_id' => $locked->id, 'failure_code' => $failureCode]
+                );
+            } else {
+                $this->walletManager->releaseReservedPayout(
+                    $wallet,
+                    (int) $locked->amount,
+                    $locked->reference.'-RELEASE',
+                    'po-release-'.$locked->id,
+                    "Dana payout dikembalikan (reversed: {$failureReason})",
+                    PayoutTransaction::class,
+                    $locked->id,
+                    $locked->mode,
+                    ['payout_id' => $locked->id, 'failure_code' => $failureCode]
+                );
+            }
+
+            if ($locked->courier_id) {
+                CourierEarning::where('payout_transaction_id', $locked->id)
+                    ->whereIn('status', ['reserved', 'paid'])
+                    ->update([
+                        'status' => 'available',
+                        'payout_transaction_id' => null,
+                        'paid_at' => null,
+                    ]);
+            }
+
+            $this->walletManager->writeAuditLog(
+                $locked->user_id,
+                'system',
+                $wallet->id,
+                'payout_reversed_released',
+                PayoutTransaction::class,
+                $locked->id,
+                ['status' => $previousStatus],
+                ['status' => 'reversed', 'failure_code' => $failureCode, 'released_amount' => (int) $locked->amount]
             );
 
             return $locked->fresh();
