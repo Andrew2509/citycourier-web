@@ -57,7 +57,7 @@ class GeocodingGatewayService
         $biasLatKey = $lat !== null ? (string) round($lat, 3) : 'none';
         $biasLngKey = $lng !== null ? (string) round($lng, 3) : 'none';
         $mode = $autocomplete ? 'auto' : 'search';
-        $cacheKey = 'geo_v3_' . md5("{$mode}|{$normalized}|{$biasLatKey}|{$biasLngKey}|{$limit}");
+        $cacheKey = 'geo_v4_' . md5("{$mode}|{$normalized}|{$biasLatKey}|{$biasLngKey}|{$limit}");
 
         $cached = Cache::get($cacheKey);
         if (is_array($cached)) {
@@ -76,18 +76,30 @@ class GeocodingGatewayService
         $sourcesUsed = [];
         $hadSuccessResponse = false;
         $hadFailure = false;
-        $biasScale = $prefersNearby ? '0.6' : '0.35';
-        $osmTags = $categoryIntent['osm_tags'] ?? [];
+        $isGenericCategory = !empty($categoryIntent['is_generic']);
+        $biasScale = ($prefersNearby || $isGenericCategory) ? '0.6' : '0.15';
+        // Hanya kirim osm_tag ke Photon saat user mencari kategori generik (mis. "universitas terdekat").
+        // Untuk nama tempat spesifik ("Universitas Indonesia", "Bandara Juanda"), jangan batasi single osm_tag.
+        $osmTags = $isGenericCategory ? ($categoryIntent['osm_tags'] ?? []) : [];
 
-        // 1) Photon (utama untuk autocomplete cepat, nama tempat, dan dukungan osm_tag kategori)
-        foreach (array_slice($variants, 0, 2) as $variant) {
+        // 1) Photon (utama untuk autocomplete cepat dan nama tempat/POI OSM)
+        foreach (array_slice($variants, 0, 3) as $variant) {
             $photon = $this->photonSearch($variant, $fetchLimit, $lat, $lng, $biasScale, $osmTags);
             if ($photon['ok']) {
                 $hadSuccessResponse = true;
                 if (!empty($photon['items'])) {
                     $candidates = array_merge($candidates, $photon['items']);
                     $sourcesUsed['photon'] = true;
-                    break;
+                    $currentRanked = $this->normalizer->filterAndRank(
+                        $this->normalizer->deduplicateAndEnrich($candidates),
+                        $rawQuery,
+                        $lat,
+                        $lng,
+                        $limit
+                    );
+                    if ($this->normalizer->hasHighConfidenceMatch($currentRanked, $rawQuery)) {
+                        break;
+                    }
                 }
             } else {
                 $hadFailure = true;
@@ -97,13 +109,32 @@ class GeocodingGatewayService
 
         $dedupedSoFar = $this->normalizer->deduplicateAndEnrich($candidates);
         $rankedSoFar = $this->normalizer->filterAndRank($dedupedSoFar, $rawQuery, $lat, $lng, $limit);
+        $hasHighConfidence = $this->normalizer->hasHighConfidenceMatch($rankedSoFar, $rawQuery);
+
+        // Jika pencarian dengan bias lokal belum menemukan POI spesifik yang cocok (mis. pencarian lintas kota),
+        // uji Photon tanpa location bias sebelum beralih ke Nominatim.
+        if (!$hasHighConfidence && $lat !== null && $lng !== null && !$prefersNearby && !$isGenericCategory) {
+            $unbiasedPhoton = $this->photonSearch($variants[0], $fetchLimit, null, null, '0.15', []);
+            if ($unbiasedPhoton['ok']) {
+                $hadSuccessResponse = true;
+                if (!empty($unbiasedPhoton['items'])) {
+                    $candidates = array_merge($candidates, $unbiasedPhoton['items']);
+                    $sourcesUsed['photon'] = true;
+                    $dedupedSoFar = $this->normalizer->deduplicateAndEnrich($candidates);
+                    $rankedSoFar = $this->normalizer->filterAndRank($dedupedSoFar, $rawQuery, $lat, $lng, $limit);
+                    $hasHighConfidence = $this->normalizer->hasHighConfidenceMatch($rankedSoFar, $rawQuery);
+                }
+            }
+        }
+
         $hasStreetHit = $this->hasStreetMatch($rankedSoFar);
         $needsFallbackOrEnrichment = count($rankedSoFar) < min(3, $limit)
+            || !$hasHighConfidence
             || ($this->normalizer->isStreetOrDetailedQuery($rawQuery) && !$hasStreetHit);
 
-        // 2) Nominatim (detail jalan kecil, gang, kantor, sekolah, RS, wilayah administratif lengkap)
+        // 2) Nominatim (kanonikal kampus/RS/bandara/mall, gang, jalan kecil, dan wilayah administratif lengkap)
         if ($needsFallbackOrEnrichment || !$autocomplete) {
-            $variantsToTry = empty($rankedSoFar) ? $variants : [reset($variants)];
+            $variantsToTry = !$hasHighConfidence ? array_slice($variants, 0, 2) : [reset($variants)];
             foreach ($variantsToTry as $variant) {
                 $nominatim = $this->nominatimSearch($variant, $fetchLimit, $lat, $lng);
                 if ($nominatim['ok']) {
@@ -111,7 +142,16 @@ class GeocodingGatewayService
                     if (!empty($nominatim['items'])) {
                         $candidates = array_merge($candidates, $nominatim['items']);
                         $sourcesUsed['nominatim'] = true;
-                        break;
+                        $checkNom = $this->normalizer->filterAndRank(
+                            $this->normalizer->deduplicateAndEnrich($candidates),
+                            $rawQuery,
+                            $lat,
+                            $lng,
+                            $limit
+                        );
+                        if ($this->normalizer->hasHighConfidenceMatch($checkNom, $rawQuery)) {
+                            break;
+                        }
                     }
                 } else {
                     $hadFailure = true;
@@ -119,8 +159,8 @@ class GeocodingGatewayService
                 }
             }
 
-            // Fallback sinonim kategori jika pencarian kategori masih kosong (mis. "minimarket terdekat" -> Alfamart/Indomaret)
-            if (empty($candidates) && $categoryIntent !== null && !empty($categoryIntent['synonym_queries'])) {
+            // Fallback sinonim kategori HANYA untuk pencarian kategori generik (mis. "minimarket terdekat")
+            if (empty($candidates) && $categoryIntent !== null && $isGenericCategory && !empty($categoryIntent['synonym_queries'])) {
                 $synonymQuery = $categoryIntent['synonym_queries'][0];
                 $photonSyn = $this->photonSearch($synonymQuery, $fetchLimit, $lat, $lng, $biasScale, $osmTags);
                 if ($photonSyn['ok'] && !empty($photonSyn['items'])) {
@@ -131,7 +171,7 @@ class GeocodingGatewayService
             }
         }
 
-        // 3) Pelias (opsional bila dikonfigurasi di server/.env)
+        // 3) Pelias / Geoapify (opsional bila dikonfigurasi di server/.env)
         $afterNom = $this->normalizer->filterAndRank(
             $this->normalizer->deduplicateAndEnrich($candidates),
             $rawQuery,
@@ -139,7 +179,7 @@ class GeocodingGatewayService
             $lng,
             $limit
         );
-        if (empty($afterNom) && $this->isPeliasConfigured()) {
+        if ((empty($afterNom) || !$this->normalizer->hasHighConfidenceMatch($afterNom, $rawQuery)) && $this->isPeliasConfigured()) {
             $pelias = $this->peliasSearch($variants[0], $fetchLimit, $lat, $lng, $autocomplete);
             if ($pelias['ok']) {
                 $hadSuccessResponse = true;
@@ -149,6 +189,16 @@ class GeocodingGatewayService
                 }
             } else {
                 $hadFailure = true;
+            }
+        }
+        if ((empty($afterNom) || !$this->normalizer->hasHighConfidenceMatch($afterNom, $rawQuery)) && $this->isGeoapifyConfigured()) {
+            $geoapify = $this->geoapifySearch($variants[0], $fetchLimit, $lat, $lng);
+            if ($geoapify['ok']) {
+                $hadSuccessResponse = true;
+                if (!empty($geoapify['items'])) {
+                    $candidates = array_merge($candidates, $geoapify['items']);
+                    $sourcesUsed['geoapify'] = true;
+                }
             }
         }
 
@@ -675,6 +725,17 @@ class GeocodingGatewayService
 
         $rawName = $data['name']
             ?? $addr['university']
+            ?? $addr['college']
+            ?? $addr['school']
+            ?? $addr['hospital']
+            ?? $addr['clinic']
+            ?? $addr['townhall']
+            ?? $addr['government']
+            ?? $addr['aeroway']
+            ?? $addr['tourism']
+            ?? $addr['leisure']
+            ?? $addr['railway']
+            ?? $addr['mall']
             ?? $addr['amenity']
             ?? $addr['building']
             ?? $addr['shop']
@@ -691,6 +752,9 @@ class GeocodingGatewayService
         $houseNumber = $addr['house_number'] ?? null;
         $postalCode = $addr['postcode'] ?? null;
         $country = $addr['country'] ?? 'Indonesia';
+        $osmClass = (string) ($data['class'] ?? '');
+        $osmTypeTag = (string) ($data['type'] ?? '');
+        $osmHint = trim("{$osmClass}:{$osmTypeTag}", ':');
 
         $formatted = $this->composeFormattedAddress(
             poiName: $poiName,
@@ -724,7 +788,8 @@ class GeocodingGatewayService
             'location_source' => 'provider',
             'has_street_name' => !empty($street),
             'poi_name' => $poiName,
-            'category' => $this->detectCategory($poiName, (string) ($data['type'] ?? $data['class'] ?? '')),
+            'osm_hint' => $osmHint,
+            'category' => $this->detectCategory($poiName, trim("{$osmTypeTag} {$osmClass}")),
         ];
     }
 
@@ -804,7 +869,8 @@ class GeocodingGatewayService
             'location_source' => 'provider',
             'has_street_name' => $street !== null,
             'poi_name' => $poiName,
-            'category' => $this->detectCategory($poiName, (string) ($osmValue ?? '')),
+            'osm_hint' => trim("{$osmKeyLower}:" . strtolower((string) ($osmValue ?? '')), ':'),
+            'category' => $this->detectCategory($poiName, trim(($osmValue ?? '') . ' ' . $osmKeyLower)),
         ];
     }
 
@@ -951,23 +1017,29 @@ class GeocodingGatewayService
             return null;
         }
 
-        if (preg_match('/universitas|kampus|institut|sekolah|politeknik|untag|university|college|school|\bsman?\b|\bsmkn?\b|\bsmpn?\b|\bsdn?\b/', $catHint)) {
+        if (preg_match('/universitas|kampus|institut|sekolah|politeknik|untag|akademi|stikes|university|college|school|\bsman?\b|\bsmkn?\b|\bsmpn?\b|\bsdn?\b/', $catHint)) {
             return 'KAMPUS / PENDIDIKAN';
         }
         if (preg_match('/hospital|rumah sakit|rsud|klinik|puskesmas|apotek|clinic|pharmacy|doctors/', $catHint)) {
             return 'KESEHATAN';
         }
-        if (preg_match('/government|townhall|courthouse|post_office|police|kantor kecamatan|kantor kelurahan|kantor desa|balai desa|kantor pos|polsek|polres|balaikota|pemkot|pemkab|kecamatan|kelurahan/', $catHint)) {
+        if (preg_match('/government|townhall|courthouse|post_office|police|kantor kecamatan|kantor kelurahan|kantor desa|balai desa|balai kota|kantor pos|polsek|polres|balaikota|pemkot|pemkab|kecamatan|kelurahan/', $catHint)) {
             return 'PEMERINTAHAN & PUBLIK';
         }
-        if (preg_match('/bus_station|station|aerodrome|ferry_terminal|bus_stop|terminal|stasiun|bandara|bandar udara|pelabuhan|halte/', $catHint)) {
+        if (preg_match('/bus_station|train_station|station|aerodrome|ferry_terminal|bus_stop|terminal|stasiun|bandara|bandar udara|pelabuhan|halte/', $catHint)) {
             return 'TRANSPORTASI';
         }
         if (preg_match('/warehouse|industrial|gudang|kawasan industri|pabrik|ekspedisi|logistik/', $catHint)) {
             return 'INDUSTRI & GUDANG';
         }
-        if (preg_match('/mall|plaza|supermarket|convenience|market|pasar|alfamart|indomaret|minimarket|toko|shop/', $catHint)) {
+        if (preg_match('/mall|plaza|department_store|supermarket|convenience|market|pasar|alfamart|indomaret|minimarket|toko|shop/', $catHint)) {
             return 'PERBELANJAAN & RETAIL';
+        }
+        if (preg_match('/hotel|guest_house|resort|hostel|penginapan|wisma/', $catHint)) {
+            return 'PERHOTELAN & PENGINAPAN';
+        }
+        if (preg_match('/attraction|museum|zoo|theme_park|wisata|monumen|kebun binatang|alun-alun|park|pantai/', $catHint)) {
+            return 'WISATA & REKREASI';
         }
         if (preg_match('/restaurant|fast_food|cafe|restoran|rumah makan|warung|kafe/', $catHint)) {
             return 'KULINER';
@@ -975,14 +1047,91 @@ class GeocodingGatewayService
         if (preg_match('/office|commercial|gedung|kantor|menara|\bbank\b|\batm\b/', $catHint)) {
             return 'PERKANTORAN & BISNIS';
         }
-        if (preg_match('/mosque|church|place_of_worship|masjid|gereja|pura|vihara/', $catHint)) {
+        if (preg_match('/mosque|church|place_of_worship|masjid|gereja|pura|vihara|klenteng/', $catHint)) {
             return 'TEMPAT IBADAH';
         }
-        if (preg_match('/hotel|apartemen|apartments|residence|wisma|perumahan|kompleks|residential/', $catHint)) {
+        if (preg_match('/apartemen|apartments|residence|perumahan|kompleks|residential/', $catHint)) {
             return 'HUNIAN / PERUMAHAN';
         }
 
         return $poiName !== null ? 'TEMPAT / POI' : null;
+    }
+
+    /**
+     * @return array{ok: bool, items: array<int, array<string, mixed>>}
+     */
+    private function geoapifySearch(string $query, int $limit, ?float $lat, ?float $lng): array
+    {
+        $apiKey = (string) config('services.geocoding.geoapify.api_key', '');
+        if ($apiKey === '') {
+            return ['ok' => true, 'items' => []];
+        }
+
+        try {
+            $params = [
+                'text' => $query,
+                'limit' => (string) $limit,
+                'filter' => 'countrycode:id',
+                'lang' => 'id',
+                'apiKey' => $apiKey,
+            ];
+            if ($lat !== null && $lng !== null) {
+                $params['bias'] = "proximity:{$lng},{$lat}";
+            }
+
+            $response = Http::timeout($this->timeout())
+                ->get('https://api.geoapify.com/v1/geocode/autocomplete', $params);
+
+            if ($response->successful()) {
+                $data = $response->json();
+                $features = is_array($data['features'] ?? null) ? $data['features'] : [];
+                $items = [];
+                foreach ($features as $feature) {
+                    $props = is_array($feature['properties'] ?? null) ? $feature['properties'] : [];
+                    $fLat = isset($props['lat']) ? (float) $props['lat'] : 0.0;
+                    $fLng = isset($props['lon']) ? (float) $props['lon'] : 0.0;
+                    if (!$this->normalizer->hasValidCoordinates($fLat, $fLng)) {
+                        continue;
+                    }
+                    $name = $this->cleanString($props['name'] ?? null);
+                    $street = $this->cleanString($props['street'] ?? null);
+                    $poiName = ($name !== null && ($street === null || strcasecmp($name, $street) !== 0)) ? $name : null;
+                    $items[] = [
+                        'place_id' => $this->cleanString($props['place_id'] ?? null),
+                        'osm_type' => null,
+                        'osm_id' => null,
+                        'formatted_address' => $this->cleanString($props['formatted'] ?? null) ?? ($name ?? ''),
+                        'house_number' => $this->cleanString($props['housenumber'] ?? null),
+                        'street_name' => $street,
+                        'neighbourhood' => $this->cleanString($props['suburb'] ?? null),
+                        'village' => $this->cleanString($props['village'] ?? ($props['suburb'] ?? null)),
+                        'district' => $this->cleanString($props['district'] ?? ($props['city_district'] ?? null)),
+                        'city' => $this->cleanString($props['city'] ?? ($props['county'] ?? null)),
+                        'province' => $this->cleanString($props['state'] ?? null),
+                        'postal_code' => $this->cleanString($props['postcode'] ?? null),
+                        'country' => $this->cleanString($props['country'] ?? null) ?? 'Indonesia',
+                        'latitude' => $fLat,
+                        'longitude' => $fLng,
+                        'location_source' => 'provider',
+                        'has_street_name' => $street !== null,
+                        'poi_name' => $poiName,
+                        'category' => $this->detectCategory($poiName, (string) ($props['result_type'] ?? '')),
+                    ];
+                }
+                return ['ok' => true, 'items' => $items];
+            }
+
+            return ['ok' => false, 'items' => []];
+        } catch (\Throwable $e) {
+            Log::warning('Geocoding Geoapify search failed: ' . $e->getMessage());
+            return ['ok' => false, 'items' => []];
+        }
+    }
+
+    private function isGeoapifyConfigured(): bool
+    {
+        return (bool) config('services.geocoding.geoapify.enabled', false)
+            && (string) config('services.geocoding.geoapify.api_key', '') !== '';
     }
 
     private function cleanString(mixed $value): ?string

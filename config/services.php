@@ -112,7 +112,7 @@ return [
         'tile_cache_ttl_seconds' => (int) env('TOMTOM_TILE_CACHE_TTL', 60),
     ],
 
-    // OpenStreetMap Geocoding Providers (Photon, Nominatim, optional Pelias)
+    // OpenStreetMap Geocoding Providers (Photon, Nominatim, optional Pelias & Geoapify)
     'geocoding' => [
         'nominatim_base_url' => rtrim((string) env('NOMINATIM_BASE_URL', 'https://nominatim.openstreetmap.org'), '/'),
         'photon_base_url' => rtrim((string) env('PHOTON_BASE_URL', 'https://photon.komoot.io'), '/'),
@@ -120,6 +120,10 @@ return [
             'enabled' => filter_var(env('PELIAS_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
             'base_url' => rtrim((string) env('PELIAS_BASE_URL', ''), '/'),
             'api_key' => (string) env('PELIAS_API_KEY', ''),
+        ],
+        'geoapify' => [
+            'enabled' => filter_var(env('GEOAPIFY_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+            'api_key' => (string) env('GEOAPIFY_API_KEY', ''),
         ],
         'user_agent' => (string) env('GEOCODING_USER_AGENT', 'CityCourierBackend/1.0 (https://www.neonflux.my.id)'),
         'timeout_seconds' => (int) env('GEOCODING_TIMEOUT_SECONDS', 15),

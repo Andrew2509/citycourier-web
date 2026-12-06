@@ -10,10 +10,31 @@ namespace App\Services\Geocoding;
 class IndonesianAddressQueryNormalizer
 {
     private const STOPWORDS = [
-        'indonesia', 'jawa', 'kota', 'kabupaten', 'kecamatan', 'kelurahan',
+        'jawa', 'kota', 'kabupaten', 'kecamatan', 'kelurahan',
         'desa', 'no', 'nomor', 'rt', 'rw', 'blok', 'block', 'jalan', 'gang',
         'perumahan', 'kompleks', 'dusun', 'kampung', 'terdekat', 'sekitar',
         'dekat', 'sini', 'di', 'ke', 'dan', 'atau', 'yang',
+    ];
+
+    /**
+     * Kata kategori generik yang tidak boleh menjadi satu-satunya dasar "exact/strong" match
+     * ketika pengguna menulis nama tempat spesifik (mis. "Universitas Indonesia", "RS Dr. Soetomo").
+     */
+    private const GENERIC_CATEGORY_TOKENS = [
+        'universitas', 'institut', 'politeknik', 'kampus', 'sekolah', 'akademi', 'stikes',
+        'sma', 'smk', 'smp', 'sd', 'negeri', 'swasta', 'tinggi', 'perguruan',
+        'rumah', 'sakit', 'umum', 'daerah', 'rs', 'rsu', 'rsud', 'klinik', 'puskesmas', 'apotek',
+        'kantor', 'pemerintah', 'pemerintahan', 'kecamatan', 'kelurahan', 'desa', 'balai',
+        'pos', 'polsek', 'polres', 'pemkot', 'pemkab',
+        'terminal', 'stasiun', 'bandara', 'bandar', 'udara', 'internasional', 'pelabuhan', 'halte',
+        'mall', 'mal', 'plaza', 'supermarket', 'minimarket', 'pasar', 'toko', 'pusat', 'perbelanjaan',
+        'hotel', 'wisma', 'penginapan', 'resort', 'apartemen', 'perumahan', 'kompleks',
+        'restoran', 'rumah', 'makan', 'warung', 'kafe', 'cafe',
+        'masjid', 'gereja', 'pura', 'vihara', 'klenteng',
+        'wisata', 'taman', 'museum', 'monumen', 'kebun', 'pantai', 'objek',
+        'gedung', 'menara', 'perkantoran', 'bank', 'atm',
+        'gudang', 'warehouse', 'industri', 'pabrik',
+        'jalan', 'gang', 'blok', 'no', 'nomor',
     ];
 
     /**
@@ -31,6 +52,31 @@ class IndonesianAddressQueryNormalizer
         '/\bumm\b/iu' => 'Universitas Muhammadiyah Malang',
         '/\bpens\b/iu' => 'Politeknik Elektronika Negeri Surabaya',
         '/\bppns\b/iu' => 'Politeknik Perkapalan Negeri Surabaya',
+        '/(?<!blok\s)(?<!gg\.?\s)(?<!gang\s)(?<!no\.?\s)\bub\b/iu' => 'Universitas Brawijaya',
+        '/(?:(?<=^)|(?<=\s))ui(?=\s+(?:depok|salemba|kampus)|\s*$)/iu' => 'Universitas Indonesia',
+        '/\bkampus\s+ui\b/iu' => 'Universitas Indonesia',
+        '/\bundip\b/iu' => 'Universitas Diponegoro',
+        '/\bunpad\b/iu' => 'Universitas Padjadjaran',
+        '/\buns\b/iu' => 'Universitas Sebelas Maret',
+        '/\busu\b/iu' => 'Universitas Sumatera Utara',
+        '/\bunhas\b/iu' => 'Universitas Hasanuddin',
+        '/\buny\b/iu' => 'Universitas Negeri Yogyakarta',
+        '/\bupi\b/iu' => 'Universitas Pendidikan Indonesia',
+        '/\bunud\b/iu' => 'Universitas Udayana',
+        '/\bunram\b/iu' => 'Universitas Mataram',
+        '/\bunand\b/iu' => 'Universitas Andalas',
+        '/\bunsri\b/iu' => 'Universitas Sriwijaya',
+        '/\bunri\b/iu' => 'Universitas Riau',
+        '/\buntan\b/iu' => 'Universitas Tanjungpura',
+        '/\bunmul\b/iu' => 'Universitas Mulawarman',
+        '/\b(?:unlam|ulm)\b/iu' => 'Universitas Lambung Mangkurat',
+        '/\buinsa\b/iu' => 'Universitas Islam Negeri Sunan Ampel',
+        '/\bipb\b/iu' => 'Institut Pertanian Bogor',
+        '/\bbinus\b/iu' => 'Universitas Bina Nusantara',
+        '/\bukp\b/iu' => 'Universitas Kristen Petra',
+        '/\bubaya\b/iu' => 'Universitas Surabaya',
+        '/\buht\b/iu' => 'Universitas Hang Tuah',
+        '/\bum\s+malang\b/iu' => 'Universitas Negeri Malang',
         '/\buniv\.?(?=\s|$)/iu' => 'Universitas',
         '/\bpoltek\.?(?=\s|$)/iu' => 'Politeknik',
         '/\bsman\b/iu' => 'SMA Negeri',
@@ -98,53 +144,92 @@ class IndonesianAddressQueryNormalizer
 
     /**
      * Deteksi apakah query merupakan pencarian kategori fasilitas/POI beserta tag OSM yang sesuai.
+     * Membedakan pencarian kategori generik ("universitas terdekat") dari nama tempat spesifik ("Universitas Indonesia")
+     * agar filter osm_tag tidak membuang POI dengan tag OSM berbeda (mis. building:university / aeroway:aerodrome).
      *
-     * @return array{category_label: string, osm_tags: array<int, string>, synonym_queries: array<int, string>}|null
+     * @return array{category_label: string, osm_tags: array<int, string>, synonym_queries: array<int, string>, is_generic: bool}|null
      */
     public function detectCategoryIntent(string $raw): ?array
     {
-        $lower = strtolower($this->normalize($raw));
+        $normalized = $this->normalize($raw);
+        $lower = strtolower($normalized);
+        $isGeneric = empty($this->extractDistinctiveTokens($normalized));
 
         $rules = [
-            '/\b(universitas|kampus|institut|politeknik)\b/iu' => [
+            '/\b(universitas|kampus|institut|politeknik|perguruan tinggi|akademi|stikes)\b/iu' => [
                 'category_label' => 'KAMPUS / PENDIDIKAN',
                 'osm_tags' => ['amenity:university', 'amenity:college'],
                 'synonym_queries' => ['Universitas', 'Kampus'],
             ],
-            '/\b(sekolah|sma negeri|smk negeri|smp negeri|sd negeri)\b/iu' => [
+            '/\b(sekolah|sma negeri|smk negeri|smp negeri|sd negeri|\bsma\b|\bsmk\b|\bsmp\b|\bsd\b)\b/iu' => [
                 'category_label' => 'KAMPUS / PENDIDIKAN',
                 'osm_tags' => ['amenity:school'],
                 'synonym_queries' => ['Sekolah'],
             ],
-            '/\b(rumah sakit|rsud|klinik|puskesmas|apotek)\b/iu' => [
+            '/\b(rumah sakit|rsud|rs\b|klinik|puskesmas|apotek)\b/iu' => [
                 'category_label' => 'KESEHATAN',
                 'osm_tags' => ['amenity:hospital', 'amenity:clinic', 'amenity:pharmacy'],
                 'synonym_queries' => ['Rumah Sakit', 'Puskesmas', 'Klinik'],
             ],
-            '/\b(kantor pemerintahan|kantor kecamatan|kantor kelurahan|kantor desa|balai kota|pemkot|pemkab|kantor pos|polsek|polres)\b/iu' => [
+            '/\b(kantor pemerintahan|kantor kecamatan|kantor kelurahan|kantor desa|balai kota|pemkot|pemkab|kantor pos|polsek|polres|kantor bupati|kantor gubernur)\b/iu' => [
                 'category_label' => 'PEMERINTAHAN & PUBLIK',
                 'osm_tags' => ['office:government', 'amenity:townhall', 'amenity:post_office', 'amenity:police'],
                 'synonym_queries' => ['Kantor Kecamatan', 'Kantor Kelurahan', 'Kantor Pemerintah'],
+            ],
+            '/\b(bandara|bandar udara)\b/iu' => [
+                'category_label' => 'TRANSPORTASI',
+                'osm_tags' => ['aeroway:aerodrome', 'aeroway:terminal'],
+                'synonym_queries' => ['Bandar Udara', 'Bandara'],
+            ],
+            '/\b(stasiun)\b/iu' => [
+                'category_label' => 'TRANSPORTASI',
+                'osm_tags' => ['railway:station'],
+                'synonym_queries' => ['Stasiun'],
+            ],
+            '/\b(terminal|halte)\b/iu' => [
+                'category_label' => 'TRANSPORTASI',
+                'osm_tags' => ['amenity:bus_station'],
+                'synonym_queries' => ['Terminal'],
+            ],
+            '/\b(pelabuhan)\b/iu' => [
+                'category_label' => 'TRANSPORTASI',
+                'osm_tags' => ['amenity:ferry_terminal'],
+                'synonym_queries' => ['Pelabuhan'],
+            ],
+            '/\b(hotel|penginapan|wisma|resort)\b/iu' => [
+                'category_label' => 'PERHOTELAN & PENGINAPAN',
+                'osm_tags' => ['tourism:hotel', 'tourism:guest_house'],
+                'synonym_queries' => ['Hotel', 'Penginapan'],
+            ],
+            '/\b(masjid|gereja|pura|vihara|klenteng)\b/iu' => [
+                'category_label' => 'TEMPAT IBADAH',
+                'osm_tags' => ['amenity:place_of_worship'],
+                'synonym_queries' => ['Masjid', 'Gereja'],
+            ],
+            '/\b(wisata|museum|kebun binatang|monumen|taman kota|alun-alun|pantai)\b/iu' => [
+                'category_label' => 'WISATA & REKREASI',
+                'osm_tags' => ['tourism:attraction', 'tourism:museum', 'tourism:zoo', 'leisure:park'],
+                'synonym_queries' => ['Tempat Wisata', 'Museum', 'Taman'],
             ],
             '/\batm\b/iu' => [
                 'category_label' => 'PERKANTORAN & BISNIS',
                 'osm_tags' => ['amenity:atm', 'amenity:bank'],
                 'synonym_queries' => ['ATM', 'Bank'],
             ],
-            '/\b(minimarket|supermarket|pasar|toko)\b/iu' => [
+            '/\b(mall|mal|plaza|pusat perbelanjaan|minimarket|supermarket|pasar|toko)\b/iu' => [
                 'category_label' => 'PERBELANJAAN & RETAIL',
-                'osm_tags' => ['shop:convenience', 'shop:supermarket', 'amenity:marketplace'],
-                'synonym_queries' => ['Alfamart', 'Indomaret', 'Supermarket', 'Pasar'],
+                'osm_tags' => ['shop:mall', 'shop:supermarket', 'shop:convenience', 'amenity:marketplace'],
+                'synonym_queries' => ['Mall', 'Supermarket', 'Alfamart', 'Indomaret', 'Pasar'],
             ],
             '/\b(restoran|rumah makan|warung|cafe|kafe)\b/iu' => [
                 'category_label' => 'KULINER',
                 'osm_tags' => ['amenity:restaurant', 'amenity:fast_food', 'amenity:cafe'],
                 'synonym_queries' => ['Restoran', 'Rumah Makan'],
             ],
-            '/\b(terminal|stasiun|bandara|bandar udara|pelabuhan|halte)\b/iu' => [
-                'category_label' => 'TRANSPORTASI',
-                'osm_tags' => ['amenity:bus_station', 'railway:station', 'aeroway:aerodrome', 'amenity:ferry_terminal'],
-                'synonym_queries' => ['Terminal', 'Stasiun', 'Bandara'],
+            '/\b(perkantoran|gedung|menara)\b/iu' => [
+                'category_label' => 'PERKANTORAN & BISNIS',
+                'osm_tags' => ['office:company', 'building:commercial'],
+                'synonym_queries' => ['Gedung Perkantoran'],
             ],
             '/\b(gudang|warehouse|kawasan industri|pabrik|ekspedisi)\b/iu' => [
                 'category_label' => 'INDUSTRI & GUDANG',
@@ -155,6 +240,7 @@ class IndonesianAddressQueryNormalizer
 
         foreach ($rules as $pattern => $config) {
             if (preg_match($pattern, $lower)) {
+                $config['is_generic'] = $isGeneric;
                 return $config;
             }
         }
@@ -176,11 +262,35 @@ class IndonesianAddressQueryNormalizer
 
         $variants = [$normalized];
 
+        // Jika query berisi "Rumah Sakit", tambahkan variasi "RSUD" / "RS" karena banyak RSUD di OSM memakai awalan RSUD
+        if (preg_match('/\brumah\s+sakit\b/iu', $normalized)) {
+            $asRsud = trim(preg_replace('/\brumah\s+sakit(?:\s+umum\s+daerah|\s+umum)?\b/iu', 'RSUD', $normalized) ?? '');
+            if ($asRsud !== '' && !$this->containsIgnoreCase($variants, $asRsud)) {
+                $variants[] = $asRsud;
+            }
+            $asRs = trim(preg_replace('/\brumah\s+sakit\b/iu', 'RS', $normalized) ?? '');
+            if ($asRs !== '' && !$this->containsIgnoreCase($variants, $asRs)) {
+                $variants[] = $asRs;
+            }
+        }
+
         // Jika masih ada kata "RSUD" -> tambahkan variasi "Rumah Sakit Umum Daerah"
         if (preg_match('/\brsud\b/iu', $normalized)) {
             $expandedRsud = trim(preg_replace('/\brsud\b/iu', 'Rumah Sakit Umum Daerah', $normalized) ?? '');
             if ($expandedRsud !== '' && !$this->containsIgnoreCase($variants, $expandedRsud)) {
                 $variants[] = $expandedRsud;
+            }
+        }
+
+        // Jika query berisi "Bandara", tambahkan variasi resmi OSM "Bandar Udara Internasional" & "Bandar Udara"
+        if (preg_match('/\bbandara\b/iu', $normalized)) {
+            $intlAirport = trim(preg_replace('/\bbandara\b/iu', 'Bandar Udara Internasional', $normalized) ?? '');
+            if ($intlAirport !== '' && !$this->containsIgnoreCase($variants, $intlAirport)) {
+                $variants[] = $intlAirport;
+            }
+            $airport = trim(preg_replace('/\bbandara\b/iu', 'Bandar Udara', $normalized) ?? '');
+            if ($airport !== '' && !$this->containsIgnoreCase($variants, $airport)) {
+                $variants[] = $airport;
             }
         }
 
@@ -214,13 +324,13 @@ class IndonesianAddressQueryNormalizer
             }
         }
 
-        // Untuk query singkatan kampus/kantor yang panjang, tambah juga query pendek asli tanpa tanda baca
+        // Untuk query singkatan kampus/kantor, tambah juga query pendek asli tanpa qualifier
         $trimmedRaw = $this->cleanPunctuation(preg_replace('/\b(?:terdekat|dekat\s+sini|di\s+sekitar|sekitar)\b/iu', '', $raw) ?? $raw);
         if ($trimmedRaw !== '' && !$this->containsIgnoreCase($variants, $trimmedRaw)) {
             $variants[] = $trimmedRaw;
         }
 
-        return array_slice($variants, 0, 3);
+        return array_slice($variants, 0, 5);
     }
 
     public function isStreetOrDetailedQuery(string $raw): bool
@@ -253,6 +363,8 @@ class IndonesianAddressQueryNormalizer
     public function extractMeaningfulTokens(string $raw): array
     {
         $normalized = strtolower($this->normalize($raw));
+        // Hanya buang "Indonesia" bila ditulis sebagai akhiran negara ", indonesia" (jangan buang pada "Universitas Indonesia")
+        $normalized = preg_replace('/,\s*indonesia\s*$/iu', '', $normalized) ?? $normalized;
         $tokens = preg_split('/[\s,.\-\/]+/u', $normalized, -1, PREG_SPLIT_NO_EMPTY) ?: [];
 
         $meaningful = [];
@@ -267,6 +379,81 @@ class IndonesianAddressQueryNormalizer
         }
 
         return array_values(array_unique($meaningful));
+    }
+
+    /**
+     * Ekstrak token pembeda (nama institusi, jalan, wilayah) di luar kata kategori generik.
+     *
+     * @return array<int, string>
+     */
+    public function extractDistinctiveTokens(string $raw): array
+    {
+        $tokens = $this->extractMeaningfulTokens($raw);
+        $distinctive = [];
+        foreach ($tokens as $token) {
+            if (in_array($token, self::GENERIC_CATEGORY_TOKENS, true)) {
+                continue;
+            }
+            $distinctive[] = $token;
+        }
+        return $distinctive;
+    }
+
+    /**
+     * Periksa apakah hasil saat ini sudah memiliki kandidat kuat yang judul/jalannya
+     * cocok dengan seluruh kata kunci pembeda query pengguna.
+     *
+     * @param  array<int, array<string, mixed>>  $results
+     */
+    public function hasHighConfidenceMatch(array $results, string $rawQuery): bool
+    {
+        if (empty($results)) {
+            return false;
+        }
+
+        $distinctive = $this->extractDistinctiveTokens($rawQuery);
+        $normalizedQuery = strtolower($this->normalize($rawQuery));
+        $variants = array_map('strtolower', $this->buildSearchVariants($rawQuery));
+        $categoryIntent = $this->detectCategoryIntent($rawQuery);
+
+        foreach (array_slice($results, 0, 3) as $item) {
+            $poi = strtolower(trim((string) ($item['poi_name'] ?? '')));
+            $street = strtolower(trim((string) ($item['street_name'] ?? '')));
+            $primary = trim($poi . ' ' . $street);
+            if ($primary === '') {
+                continue;
+            }
+
+            if ($normalizedQuery !== '' && $poi !== '' && ($poi === $normalizedQuery || in_array($poi, $variants, true))) {
+                return true;
+            }
+
+            if ($poi !== '' && $normalizedQuery !== '' && (str_starts_with($poi, $normalizedQuery) || str_contains($poi, $normalizedQuery))) {
+                if ($categoryIntent === null || count($results) >= 2) {
+                    return true;
+                }
+            }
+
+            if (empty($distinctive)) {
+                if ($categoryIntent !== null && strcasecmp((string) ($item['category'] ?? ''), $categoryIntent['category_label']) === 0) {
+                    return true;
+                }
+                continue;
+            }
+
+            $matchedCount = 0;
+            foreach ($distinctive as $token) {
+                if (str_contains($primary, $token)) {
+                    $matchedCount++;
+                }
+            }
+
+            if ($matchedCount >= count($distinctive) && ($categoryIntent === null || count($results) >= 2)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -358,15 +545,29 @@ class IndonesianAddressQueryNormalizer
         int $limit
     ): array {
         $normalizedQuery = strtolower($this->normalize($rawQuery));
+        $variantQueries = array_map('strtolower', $this->buildSearchVariants($rawQuery));
         $tokens = $this->extractMeaningfulTokens($rawQuery);
+        $distinctiveTokens = $this->extractDistinctiveTokens($rawQuery);
         $wantsStreet = $this->isStreetOrDetailedQuery($rawQuery);
         $categoryIntent = $this->detectCategoryIntent($rawQuery);
+        $prefersNearby = $this->prefersNearby($rawQuery);
 
         $exactOrStrong = [];
         $relaxed = [];
 
         foreach ($candidates as $candidate) {
-            $scored = $this->evaluateCandidate($candidate, $normalizedQuery, $tokens, $wantsStreet, $categoryIntent, $biasLat, $biasLng);
+            $scored = $this->evaluateCandidate(
+                $candidate,
+                $normalizedQuery,
+                $variantQueries,
+                $tokens,
+                $distinctiveTokens,
+                $wantsStreet,
+                $categoryIntent,
+                $prefersNearby,
+                $biasLat,
+                $biasLng
+            );
             if ($scored === null) {
                 continue;
             }
@@ -387,7 +588,7 @@ class IndonesianAddressQueryNormalizer
         $stripScore = function (array $items) use ($limit): array {
             $out = [];
             foreach (array_slice($items, 0, $limit) as $item) {
-                unset($item['_score']);
+                unset($item['_score'], $item['osm_hint']);
                 $out[] = $item;
             }
             return $out;
@@ -403,16 +604,21 @@ class IndonesianAddressQueryNormalizer
      * Evaluasi kecocokan kandidat terhadap kata kunci dengan dukungan exact, prefix, dan fuzzy Levenshtein.
      *
      * @param  array<string, mixed>  $candidate
+     * @param  array<int, string>  $variantQueries
      * @param  array<int, string>  $tokens
-     * @param  array{category_label: string, osm_tags: array<int, string>, synonym_queries: array<int, string>}|null  $categoryIntent
+     * @param  array<int, string>  $distinctiveTokens
+     * @param  array{category_label: string, osm_tags: array<int, string>, synonym_queries: array<int, string>, is_generic?: bool}|null  $categoryIntent
      * @return array{score: float, is_strong: bool}|null
      */
     private function evaluateCandidate(
         array $candidate,
         string $normalizedQuery,
+        array $variantQueries,
         array $tokens,
+        array $distinctiveTokens,
         bool $wantsStreet,
         ?array $categoryIntent,
+        bool $prefersNearby,
         ?float $biasLat,
         ?float $biasLng
     ): ?array {
@@ -432,7 +638,7 @@ class IndonesianAddressQueryNormalizer
         $province = strtolower((string) ($candidate['province'] ?? ''));
         $postal = strtolower((string) ($candidate['postal_code'] ?? ''));
         $category = strtolower((string) ($candidate['category'] ?? ''));
-        $formatted = strtolower((string) ($candidate['formatted_address'] ?? ''));
+        $formatted = strtolower(preg_replace('/,\s*indonesia\s*$/iu', '', (string) ($candidate['formatted_address'] ?? '')) ?? '');
 
         $haystack = trim(implode(' ', array_filter([
             $street, $poi, $house, $neighbourhood, $village, $district, $city, $province, $postal, $category, $formatted,
@@ -446,6 +652,9 @@ class IndonesianAddressQueryNormalizer
         $score = 0.0;
         $exactMatches = 0;
         $fuzzyMatches = 0;
+        $distinctiveExact = 0;
+        $distinctiveFuzzy = 0;
+        $distinctiveInPoi = 0;
         $categoryMatched = $categoryIntent !== null
             && $category !== ''
             && strcasecmp($category, $categoryIntent['category_label']) === 0;
@@ -455,45 +664,63 @@ class IndonesianAddressQueryNormalizer
             $primaryMatched = 0;
 
             foreach ($tokens as $token) {
+                $isDistinctive = in_array($token, $distinctiveTokens, true);
                 $tokenWeight = 0.0;
                 if (str_contains($haystack, $token)) {
                     $tokenWeight = 1.0;
                     $exactMatches++;
+                    if ($isDistinctive) {
+                        $distinctiveExact++;
+                    }
                 } else {
                     $tokenWeight = $this->bestFuzzyWordMatch($token, $haystackWords);
                     if ($tokenWeight > 0.0) {
                         $fuzzyMatches++;
+                        if ($isDistinctive) {
+                            $distinctiveFuzzy++;
+                        }
                     }
                 }
 
                 $weightedMatched += $tokenWeight;
 
+                $inPoiOrStreet = ($poi !== '' && $this->containsOrFuzzy($poi, $token))
+                    || ($street !== '' && $this->containsOrFuzzy($street, $token));
                 if (
                     $tokenWeight > 0.0 && (
-                        ($street !== '' && $this->containsOrFuzzy($street, $token)) ||
-                        ($poi !== '' && $this->containsOrFuzzy($poi, $token)) ||
+                        $inPoiOrStreet ||
                         ($neighbourhood !== '' && $this->containsOrFuzzy($neighbourhood, $token))
                     )
                 ) {
                     $primaryMatched++;
+                    if ($isDistinctive && $poi !== '' && $this->containsOrFuzzy($poi, $token)) {
+                        $distinctiveInPoi++;
+                    }
                 }
             }
 
             if ($weightedMatched <= 0.0) {
-                if ($categoryMatched) {
+                if ($categoryMatched && empty($distinctiveTokens)) {
                     $score += 45.0;
-                } elseif ($categoryIntent !== null && $category !== '') {
+                } elseif ($categoryIntent !== null && $category !== '' && empty($distinctiveTokens)) {
                     $score += 20.0;
                 } else {
                     return null;
                 }
             } elseif ($categoryMatched) {
-                $score += 25.0;
+                $score += 24.0;
             }
 
             $ratio = $weightedMatched / count($tokens);
-            $score += $ratio * 60.0;
-            $score += $primaryMatched * 18.0;
+            $score += $ratio * 65.0;
+            $score += $primaryMatched * 16.0;
+
+            if (!empty($distinctiveTokens)) {
+                $distinctiveMatched = $distinctiveExact + ($distinctiveFuzzy * 0.75);
+                $distinctiveRatio = $distinctiveMatched / count($distinctiveTokens);
+                $score += $distinctiveRatio * 75.0;
+                $score += ($distinctiveInPoi / count($distinctiveTokens)) * 40.0;
+            }
 
             if ($wantsStreet && $street !== '') {
                 $score += 20.0;
@@ -503,19 +730,55 @@ class IndonesianAddressQueryNormalizer
             }
         }
 
-        // Exact / prefix bonus pada judul utama
+        // Exact / prefix / substring bonus pada judul POI utama atau nama jalan
         $primaryLabel = $poi !== '' ? $poi : $street;
         if ($primaryLabel !== '' && $normalizedQuery !== '') {
-            if ($primaryLabel === $normalizedQuery) {
-                $score += 35.0;
-            } elseif (str_starts_with($primaryLabel, $normalizedQuery) || str_contains($normalizedQuery, $primaryLabel)) {
-                $score += 20.0;
+            $matchedVariant = false;
+            foreach ($variantQueries as $vq) {
+                if ($vq !== '' && (str_starts_with($primaryLabel, $vq) || str_contains($primaryLabel, $vq))) {
+                    $matchedVariant = true;
+                    break;
+                }
+            }
+            if ($primaryLabel === $normalizedQuery || in_array($primaryLabel, $variantQueries, true)) {
+                $score += 80.0;
+            } elseif (str_starts_with($primaryLabel, $normalizedQuery) || str_contains($primaryLabel, $normalizedQuery) || $matchedVariant) {
+                $score += 45.0;
+            } elseif (str_contains($normalizedQuery, $primaryLabel)) {
+                $score += 25.0;
+            }
+        }
+
+        // Prioritaskan entitas POI utama dan turunkan sub-fasilitas minor (ATM / halte / bank)
+        $osmHint = strtolower((string) ($candidate['osm_hint'] ?? ''));
+        $isPrimaryEntityOsm = str_contains($osmHint, 'amenity:university')
+            || str_contains($osmHint, 'building:university')
+            || str_contains($osmHint, 'amenity:hospital')
+            || str_contains($osmHint, 'aeroway:aerodrome')
+            || str_contains($osmHint, 'aeroway:terminal')
+            || str_contains($osmHint, 'railway:station')
+            || str_contains($osmHint, 'shop:mall')
+            || str_contains($osmHint, 'tourism:hotel')
+            || str_contains($osmHint, 'amenity:place_of_worship')
+            || str_contains($osmHint, 'amenity:townhall');
+        if ($isPrimaryEntityOsm && $categoryIntent !== null && !($categoryIntent['is_generic'] ?? false)) {
+            $score += 35.0;
+        }
+
+        $isMinorSubPoi = $poi !== '' && (
+            preg_match('/^(?:atm|bank|halte|pos\s+|parkir|lounge|toilet|pintu|gerbang)\b/i', $poi)
+            || str_contains($osmHint, 'amenity:atm')
+            || str_contains($osmHint, 'highway:bus_stop')
+        );
+        if ($categoryIntent !== null && !($categoryIntent['is_generic'] ?? false) && $isMinorSubPoi) {
+            if (!preg_match('/\b(atm|bank|halte|bus|parkir)\b/i', $normalizedQuery)) {
+                $score -= 80.0;
             }
         }
 
         foreach (['street_name', 'poi_name', 'village', 'district', 'city', 'province', 'postal_code'] as $field) {
             if (!empty($candidate[$field])) {
-                $score += 2.2;
+                $score += 2.0;
             }
         }
 
@@ -528,13 +791,25 @@ class IndonesianAddressQueryNormalizer
 
         if ($biasLat !== null && $biasLng !== null) {
             $distanceKm = $this->haversineKm($biasLat, $biasLng, $lat, $lng);
-            $score += 15.0 / (1.0 + ($distanceKm / 15.0));
+            $proxScale = $prefersNearby ? 25.0 : 12.0;
+            // Untuk pencarian nama tempat spesifik, bonus jarak hanya penuh jika nama pembeda benar-benar cocok
+            if (!empty($distinctiveTokens) && !$prefersNearby) {
+                $dMatchRatio = ($distinctiveExact + $distinctiveFuzzy) / count($distinctiveTokens);
+                $proxScale *= min(1.0, $dMatchRatio);
+            }
+            $score += $proxScale / (1.0 + ($distanceKm / 15.0));
         }
 
-        $isStrong = $categoryMatched
-            || ($exactMatches > 0)
-            || ($fuzzyMatches > 0 && count($tokens) <= 2)
-            || ($fuzzyMatches / max(1, count($tokens)) >= 0.5);
+        if (!empty($distinctiveTokens)) {
+            $distinctiveHits = $distinctiveExact + $distinctiveFuzzy;
+            $isStrong = $distinctiveExact > 0
+                || ($distinctiveHits / count($distinctiveTokens) >= 0.5);
+        } else {
+            $isStrong = $categoryMatched
+                || ($exactMatches > 0)
+                || ($fuzzyMatches > 0 && count($tokens) <= 2)
+                || ($fuzzyMatches / max(1, count($tokens)) >= 0.5);
+        }
 
         return [
             'score' => $score,
@@ -552,14 +827,14 @@ class IndonesianAddressQueryNormalizer
             return 0.0;
         }
 
-        $maxDist = $len >= 7 ? 2 : ($len >= 4 ? 1 : 0);
+        $maxDist = $len >= 8 ? 2 : ($len >= 4 ? 1 : 0);
         $best = 0.0;
 
         foreach ($words as $word) {
             if ($word === '') {
                 continue;
             }
-            if (str_starts_with($word, $token) || str_starts_with($token, $word)) {
+            if (str_starts_with($word, $token) || (strlen($word) >= 3 && str_starts_with($token, $word))) {
                 $best = max($best, 0.85);
                 continue;
             }

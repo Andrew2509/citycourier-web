@@ -491,4 +491,129 @@ class DetailedAddressGeocodingTest extends TestCase
         $missResp->assertOk()
             ->assertJsonStructure(['success', 'data', 'alternatives', 'source', 'normalized_query']);
     }
+
+    public function test_named_campus_hospital_and_airport_queries_do_not_send_restrictive_osm_tag_and_rank_exact_poi_first(): void
+    {
+        $photonQueries = [];
+
+        Http::fake([
+            'https://photon.komoot.io/api*' => function ($request) use (&$photonQueries) {
+                $data = $request->data();
+                $photonQueries[] = $data;
+                $q = strtolower((string) ($data['q'] ?? ''));
+
+                if (str_contains($q, 'universitas indonesia') && isset($data['lat'])) {
+                    // Simulasi bias Surabaya yang mengembalikan kampus Surabaya
+                    return Http::response([
+                        'features' => [
+                            [
+                                'geometry' => ['coordinates' => [112.785, -7.266]],
+                                'properties' => [
+                                    'osm_id' => 7001,
+                                    'osm_type' => 'W',
+                                    'osm_key' => 'amenity',
+                                    'osm_value' => 'university',
+                                    'name' => 'Kampus C Universitas Airlangga',
+                                    'street' => 'Jl. Mulyorejo',
+                                    'city' => 'Surabaya',
+                                    'state' => 'Jawa Timur',
+                                    'country' => 'Indonesia',
+                                ],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                if (str_contains($q, 'universitas indonesia') && !isset($data['lat'])) {
+                    // Tanpa bias lokal -> UI Depok
+                    return Http::response([
+                        'features' => [
+                            [
+                                'geometry' => ['coordinates' => [106.8272, -6.3606]],
+                                'properties' => [
+                                    'osm_id' => 7002,
+                                    'osm_type' => 'R',
+                                    'osm_key' => 'amenity',
+                                    'osm_value' => 'university',
+                                    'name' => 'Universitas Indonesia',
+                                    'street' => 'Jalan Prof. Dr. Sudjono D Pusponegoro',
+                                    'city' => 'Depok',
+                                    'state' => 'Jawa Barat',
+                                    'country' => 'Indonesia',
+                                ],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                if (str_contains($q, 'rsud dr. soetomo')) {
+                    return Http::response([
+                        'features' => [
+                            [
+                                'geometry' => ['coordinates' => [112.7582, -7.2681]],
+                                'properties' => [
+                                    'osm_id' => 7003,
+                                    'osm_type' => 'W',
+                                    'osm_key' => 'amenity',
+                                    'osm_value' => 'hospital',
+                                    'name' => 'RSUD Dr. Soetomo',
+                                    'street' => 'Jalan Dharmawangsa',
+                                    'city' => 'Surabaya',
+                                    'state' => 'Jawa Timur',
+                                    'country' => 'Indonesia',
+                                ],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                if (str_contains($q, 'bandar udara internasional juanda')) {
+                    return Http::response([
+                        'features' => [
+                            [
+                                'geometry' => ['coordinates' => [112.7869, -7.3798]],
+                                'properties' => [
+                                    'osm_id' => 7004,
+                                    'osm_type' => 'W',
+                                    'osm_key' => 'aeroway',
+                                    'osm_value' => 'aerodrome',
+                                    'name' => 'Bandar Udara Internasional Juanda',
+                                    'street' => 'Jalan Insinyur Haji Juanda',
+                                    'city' => 'Sidoarjo',
+                                    'state' => 'Jawa Timur',
+                                    'country' => 'Indonesia',
+                                ],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                return Http::response(['features' => []], 200);
+            },
+            'https://nominatim.openstreetmap.org/search*' => Http::response([], 200),
+        ]);
+
+        // 1. UI Depok tidak kalah oleh kampus Surabaya saat user berada di Surabaya
+        $uiResp = $this->getJson('/api/geocoding/autocomplete?q=' . urlencode('Universitas Indonesia') . '&lat=-7.2575&lng=112.7521');
+        $uiResp->assertOk()
+            ->assertJsonPath('data.0.poi_name', 'Universitas Indonesia')
+            ->assertJsonPath('data.0.city', 'Depok');
+
+        // 2. Rumah Sakit Dr. Soetomo otomatis menemukan RSUD Dr. Soetomo
+        $rsResp = $this->getJson('/api/geocoding/search?q=' . urlencode('Rumah Sakit Dr. Soetomo') . '&lat=-7.2575&lng=112.7521');
+        $rsResp->assertOk()
+            ->assertJsonPath('data.0.poi_name', 'RSUD Dr. Soetomo')
+            ->assertJsonPath('data.0.category', 'KESEHATAN');
+
+        // 3. Bandara Juanda tidak terkunci ke amenity:bus_station dan menemukan Bandar Udara Internasional Juanda
+        $airportResp = $this->getJson('/api/geocoding/search?q=' . urlencode('Bandara Juanda') . '&lat=-7.2575&lng=112.7521');
+        $airportResp->assertOk()
+            ->assertJsonPath('data.0.poi_name', 'Bandar Udara Internasional Juanda')
+            ->assertJsonPath('data.0.category', 'TRANSPORTASI');
+
+        // Pastikan tidak ada request named POI yang membawa osm_tag
+        foreach ($photonQueries as $sent) {
+            $this->assertArrayNotHasKey('osm_tag', $sent);
+        }
+    }
 }
