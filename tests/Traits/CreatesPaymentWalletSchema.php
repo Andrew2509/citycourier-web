@@ -203,6 +203,7 @@ trait CreatesPaymentWalletSchema
         $files = array_merge(
             glob(database_path('migrations/2026_11_17_*.php')) ?: [],
             glob(database_path('migrations/2026_11_18_*.php')) ?: [],
+            glob(database_path('migrations/2026_12_06_*.php')) ?: [],
         );
         sort($files);
 

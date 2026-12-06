@@ -142,16 +142,33 @@ class FinanceController extends Controller
 
     public function withdrawals(Request $request): View
     {
-        $withdrawals = PayoutTransaction::with(['user', 'destination'])
+        $status = $request->string('status')->toString();
+        $query = PayoutTransaction::with(['user', 'destination'])
             ->where('owner_type', 'customer')
-            ->orderByDesc('id')
-            ->paginate(20)
-            ->withQueryString();
+            ->orderByDesc('id');
 
+        if ($status !== '' && $status !== 'all') {
+            $query->where('status', $status);
+        }
+
+        $withdrawals = $query->paginate(20)->withQueryString();
         $mode = $this->providerResolver->currentMode();
         $withdrawalEnabled = $this->providerResolver->isCustomerWithdrawalEnabled();
+        $activeProvider = $this->providerResolver->safePayoutProviderCode();
+        $stuckCount = PayoutTransaction::where('owner_type', 'customer')
+            ->whereIn('status', ['pending', 'processing'])
+            ->get()
+            ->filter(fn (PayoutTransaction $w) => $w->needsAdminAttention())
+            ->count();
 
-        return view('admin.finance.withdrawals', compact('withdrawals', 'mode', 'withdrawalEnabled'));
+        return view('admin.finance.withdrawals', compact(
+            'withdrawals',
+            'mode',
+            'withdrawalEnabled',
+            'status',
+            'activeProvider',
+            'stuckCount'
+        ));
     }
 
     public function earnings(Request $request): View

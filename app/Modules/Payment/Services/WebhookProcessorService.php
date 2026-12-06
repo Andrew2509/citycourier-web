@@ -35,18 +35,19 @@ class WebhookProcessorService
      */
     public function receiveWebhook(
         string $providerCode,
-        string $category, // payment | payout
+        string $category, // payment | payout | customer_payout
         array $headers,
         string $rawBody,
         array $payload
     ): array {
         $providerCode = strtolower($providerCode);
+        $isPayout = in_array($category, ['payout', 'customer_payout'], true);
 
-        $signatureValid = $category === 'payout'
+        $signatureValid = $isPayout
             ? $this->providerResolver->resolveWebhookPayoutProvider($providerCode)->verifyPayoutWebhookSignature($headers, $rawBody, $payload)
             : $this->providerResolver->resolveWebhookPaymentProvider($providerCode)->verifyWebhookSignature($headers, $rawBody, $payload);
 
-        $parsed = $category === 'payout'
+        $parsed = $isPayout
             ? $this->providerResolver->resolveWebhookPayoutProvider($providerCode)->parsePayoutWebhook($payload)
             : $this->providerResolver->resolveWebhookPaymentProvider($providerCode)->parsePaymentWebhook($payload);
 
@@ -129,8 +130,9 @@ class WebhookProcessorService
             $payload = $webhook->payload ?? [];
 
             try {
-                if ($category === 'payout') {
-                    $this->handlePayoutEvent($webhook->provider, $payload);
+                if (in_array($category, ['payout', 'customer_payout'], true)) {
+                    $ownerScope = $category === 'customer_payout' ? 'customer' : null;
+                    $this->handlePayoutEvent($webhook->provider, $payload, $ownerScope);
                 } else {
                     $this->handlePaymentEvent($webhook->provider, $payload);
                 }
@@ -225,7 +227,7 @@ class WebhookProcessorService
         }
     }
 
-    private function handlePayoutEvent(string $providerCode, array $payload): void
+    private function handlePayoutEvent(string $providerCode, array $payload, ?string $ownerScope = null): void
     {
         $parsed = $this->providerResolver->resolveWebhookPayoutProvider($providerCode)->parsePayoutWebhook($payload);
         $externalId = $parsed['external_id'];
@@ -233,12 +235,15 @@ class WebhookProcessorService
         $status = $parsed['status'];
 
         $payout = PayoutTransaction::query()
+            ->when($ownerScope !== null, fn ($q) => $q->where('owner_type', $ownerScope))
             ->when($externalId !== '', fn ($q) => $q->where('reference', $externalId))
             ->when($externalId === '' && $providerRef !== '', fn ($q) => $q->where('provider_reference', $providerRef))
             ->first();
 
         if (! $payout && $providerRef !== '') {
-            $payout = PayoutTransaction::where('provider_reference', $providerRef)->first();
+            $payout = PayoutTransaction::where('provider_reference', $providerRef)
+                ->when($ownerScope !== null, fn ($q) => $q->where('owner_type', $ownerScope))
+                ->first();
         }
 
         if ($payout) {

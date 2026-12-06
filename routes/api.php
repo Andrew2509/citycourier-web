@@ -227,13 +227,17 @@ Route::prefix('v1')->group(function () {
         ->name('api.v1.webhooks.xendit.payment');
     Route::post('/webhooks/xendit/payout', [\App\Http\Controllers\Api\V1\WebhookV1Controller::class, 'xenditPayout'])
         ->name('api.v1.webhooks.xendit.payout');
+    Route::post('/webhooks/xendit/customer-payout', [\App\Http\Controllers\Api\V1\WebhookV1Controller::class, 'xenditCustomerPayout'])
+        ->name('api.v1.webhooks.xendit.customer-payout');
 
     Route::middleware('auth:sanctum')->group(function () {
-        // Customer Wallet & Payment APIs
-        Route::prefix('customer/wallet')->group(function () {
+        // Customer Wallet & Payment APIs (role CUSTOMER only)
+        Route::prefix('customer/wallet')->middleware('customer.only')->group(function () {
             Route::get('/', [\App\Http\Controllers\Api\V1\CustomerWalletController::class, 'show']);
             Route::get('/transactions', [\App\Http\Controllers\Api\V1\CustomerWalletController::class, 'transactions']);
-            Route::get('/transactions/{id}', [\App\Http\Controllers\Api\V1\CustomerWalletController::class, 'transactionDetail']);
+            Route::get('/transactions/{id}', [\App\Http\Controllers\Api\V1\CustomerWalletController::class, 'transactionDetail'])
+                ->whereNumber('id');
+            Route::get('/notifications', [\App\Http\Controllers\Api\V1\CustomerWalletController::class, 'notifications']);
 
             Route::get('/topups/methods', [\App\Http\Controllers\Api\V1\CustomerTopupController::class, 'methods']);
             Route::post('/topups', [\App\Http\Controllers\Api\V1\CustomerTopupController::class, 'store']);
@@ -243,15 +247,22 @@ Route::prefix('v1')->group(function () {
             Route::post('/payments', [\App\Http\Controllers\Api\V1\CustomerWalletPaymentController::class, 'store']);
 
             Route::get('/withdrawals', [\App\Http\Controllers\Api\V1\CustomerWithdrawalController::class, 'index']);
-            Route::post('/withdrawals', [\App\Http\Controllers\Api\V1\CustomerWithdrawalController::class, 'store']);
+            Route::get('/withdrawals/{id}', [\App\Http\Controllers\Api\V1\CustomerWithdrawalController::class, 'show'])
+                ->whereNumber('id');
+            Route::post('/withdrawals', [\App\Http\Controllers\Api\V1\CustomerWithdrawalController::class, 'store'])
+                ->middleware('throttle:10,1');
 
             Route::get('/refunds', [\App\Http\Controllers\Api\V1\CustomerRefundController::class, 'index']);
             Route::post('/refunds', [\App\Http\Controllers\Api\V1\CustomerRefundController::class, 'store']);
 
             Route::get('/destinations', [\App\Http\Controllers\Api\V1\CustomerDestinationController::class, 'index']);
             Route::post('/destinations/inquiry', [\App\Http\Controllers\Api\V1\CustomerDestinationController::class, 'inquire']);
-            Route::post('/destinations', [\App\Http\Controllers\Api\V1\CustomerDestinationController::class, 'store']);
-            Route::patch('/destinations/{id}', [\App\Http\Controllers\Api\V1\CustomerDestinationController::class, 'update']);
+            Route::post('/destinations/request-otp', [\App\Http\Controllers\Api\V1\CustomerDestinationController::class, 'requestOtp'])
+                ->middleware('throttle:5,1');
+            Route::post('/destinations', [\App\Http\Controllers\Api\V1\CustomerDestinationController::class, 'store'])
+                ->middleware('throttle:10,1');
+            Route::patch('/destinations/{id}', [\App\Http\Controllers\Api\V1\CustomerDestinationController::class, 'update'])
+                ->middleware('throttle:10,1');
         });
 
         // Courier Wallet, Earnings & Auto-Payout APIs

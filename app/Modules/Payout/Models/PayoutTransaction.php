@@ -112,7 +112,9 @@ class PayoutTransaction extends Model
             return false;
         }
 
-        if ($this->requiresAction() || $this->failure_code === 'PROVIDER_TIMEOUT') {
+        if (($this->status === 'pending' && $this->provider_reference === null)
+            || $this->requiresAction()
+            || $this->failure_code === 'PROVIDER_TIMEOUT') {
             return true;
         }
 

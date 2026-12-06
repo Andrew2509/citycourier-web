@@ -32,6 +32,7 @@ return [
     'customer_withdrawal_min_amount_idr' => (int) env('CUSTOMER_WITHDRAWAL_MIN_IDR', 10000),
     'customer_withdrawal_max_amount_idr' => (int) env('CUSTOMER_WITHDRAWAL_MAX_IDR', 5000000),
     'customer_withdrawal_fee_idr' => (int) env('CUSTOMER_WITHDRAWAL_FEE_IDR', 0),
+    'customer_destination_require_otp' => (bool) env('CUSTOMER_DESTINATION_REQUIRE_OTP', false),
 
     /*
     |--------------------------------------------------------------------------

@@ -14,6 +14,7 @@ use App\Modules\Payout\Services\PayoutService;
 use App\Modules\Wallet\Models\PayoutDestination;
 use App\Modules\Wallet\Services\WalletLedgerManager;
 use App\Services\AccountSecurityService;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -429,6 +430,12 @@ class CourierWalletV1Controller extends Controller
                 'message' => 'Tujuan payout kurir berhasil ditambahkan.',
                 'data' => $dest->toApiArray(),
             ], 201);
+        } catch (ModelNotFoundException) {
+            return response()->json([
+                'success' => false,
+                'error_code' => 'DESTINATION_NOT_FOUND',
+                'message' => 'Rekening/e-wallet tujuan tidak ditemukan.',
+            ], 404);
         } catch (InvalidArgumentException $e) {
             return response()->json([
                 'success' => false,
@@ -479,6 +486,12 @@ class CourierWalletV1Controller extends Controller
                 'message' => $result['message'] ?? 'Hasil pengecekan rekening dimuat.',
                 'data' => $result,
             ]);
+        } catch (ModelNotFoundException) {
+            return response()->json([
+                'success' => false,
+                'error_code' => 'DESTINATION_NOT_FOUND',
+                'message' => 'Rekening/e-wallet tujuan tidak ditemukan.',
+            ], 404);
         } catch (InvalidArgumentException $e) {
             return response()->json([
                 'success' => false,
@@ -557,6 +570,12 @@ class CourierWalletV1Controller extends Controller
                     'idempotent_replay' => $result['idempotent_replay'],
                 ]),
             ], $result['idempotent_replay'] ? 200 : 201);
+        } catch (ModelNotFoundException) {
+            return response()->json([
+                'success' => false,
+                'error_code' => 'DESTINATION_NOT_FOUND',
+                'message' => 'Rekening/e-wallet tujuan tidak ditemukan.',
+            ], 404);
         } catch (InvalidArgumentException $e) {
             return response()->json([
                 'success' => false,

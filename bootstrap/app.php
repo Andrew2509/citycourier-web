@@ -17,6 +17,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'menu.permission' => \App\Http\Middleware\CheckMenuPermission::class,
             'admin' => \App\Http\Middleware\AdminMiddleware::class,
+            'customer.only' => \App\Http\Middleware\EnsureCustomerRole::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

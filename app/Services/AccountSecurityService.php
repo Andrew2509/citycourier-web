@@ -459,6 +459,45 @@ class AccountSecurityService
         ];
     }
 
+    public function verifySecurityOtp(User $user, string $otp): array
+    {
+        $phone = PhoneNumber::normalize($user->phone);
+        if ($phone === null || ! $user->hasVerifiedPhone()) {
+            return [
+                'ok' => false,
+                'status_code' => 422,
+                'code' => 'PHONE_NOT_VERIFIED',
+                'message' => 'Nomor telepon terverifikasi diperlukan untuk verifikasi OTP.',
+            ];
+        }
+
+        $otpResult = $this->phoneVerification->verify(
+            PhoneVerificationService::PURPOSE_SECURITY_PIN,
+            $phone,
+            trim($otp),
+            (int) $user->id
+        );
+
+        if (($otpResult['status'] ?? null) !== PhoneVerificationService::STATUS_OK) {
+            $status = $otpResult['status'] ?? PhoneVerificationService::STATUS_INVALID;
+            $message = match ($status) {
+                PhoneVerificationService::STATUS_EXPIRED => AuthController::OTP_EXPIRED_MESSAGE,
+                PhoneVerificationService::STATUS_TOO_MANY => AuthController::OTP_TOO_MANY_MESSAGE,
+                default => AuthController::OTP_INVALID_MESSAGE,
+            };
+
+            return [
+                'ok' => false,
+                'status_code' => 422,
+                'code' => 'OTP_'.strtoupper((string) $status),
+                'message' => $message,
+                'attempts_left' => $otpResult['attempts_left'] ?? null,
+            ];
+        }
+
+        return ['ok' => true];
+    }
+
     public function updatePreferences(User $user, array $input, ?Request $request = null): array
     {
         $updates = [];

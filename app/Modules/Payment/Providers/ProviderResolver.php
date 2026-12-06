@@ -34,6 +34,13 @@ class ProviderResolver
     {
         $mode = $this->currentMode();
         if ($mode === 'production') {
+            if (Schema::hasTable('settings')) {
+                $dbApproved = Setting::where('key', 'customer_withdrawal_regulatory_approved')->value('value');
+                if ($dbApproved !== null && $dbApproved !== '') {
+                    return filter_var($dbApproved, FILTER_VALIDATE_BOOLEAN);
+                }
+            }
+
             return (bool) config('payment_wallet.customer_withdrawal_regulatory_approved', false);
         }
 

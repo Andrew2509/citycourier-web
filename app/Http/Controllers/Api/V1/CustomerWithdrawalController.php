@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Modules\Payout\Models\PayoutTransaction;
 use App\Modules\Payout\Services\PayoutService;
 use App\Services\AccountSecurityService;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
@@ -42,6 +43,27 @@ class CustomerWithdrawalController extends Controller
                     'total' => $paginator->total(),
                 ],
             ],
+        ]);
+    }
+
+    public function show(Request $request, int $id): JsonResponse
+    {
+        $payout = PayoutTransaction::where('user_id', $request->user()->id)
+            ->where('owner_type', 'customer')
+            ->findOrFail($id);
+
+        if (in_array($payout->status, ['pending', 'processing'], true) && $payout->provider !== 'mock') {
+            try {
+                $payout = $this->payoutService->verifyPayoutStatusWithProvider($payout->id);
+            } catch (\Throwable) {
+                // Keep latest persisted state if provider inquiry is temporarily unreachable
+            }
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Detail penarikan dana pelanggan berhasil dimuat.',
+            'data' => $payout->toApiArray(),
         ]);
     }
 
@@ -88,13 +110,29 @@ class CustomerWithdrawalController extends Controller
                 $idempotencyKey
             );
 
+            $payoutModel = $result['payout'];
+            $message = match ($payoutModel->status) {
+                'completed' => 'Penarikan dana berhasil dicairkan ke rekening/e-wallet tujuan.',
+                'failed', 'reversed' => 'Penarikan dana gagal diproses dan saldo tersedia telah dikembalikan.',
+                'processing' => $payoutModel->requiresAction()
+                    ? 'Permintaan penarikan diterima Xendit dan menunggu tindakan lanjutan.'
+                    : 'Permintaan penarikan sedang diproses otomatis melalui Xendit.',
+                default => 'Permintaan penarikan wallet berhasil diajukan.',
+            };
+
             return response()->json([
                 'success' => true,
-                'message' => 'Permintaan penarikan wallet berhasil diproses.',
-                'data' => array_merge($result['payout']->toApiArray(), [
+                'message' => $message,
+                'data' => array_merge($payoutModel->toApiArray(), [
                     'idempotent_replay' => $result['idempotent_replay'],
                 ]),
             ], $result['idempotent_replay'] ? 200 : 201);
+        } catch (ModelNotFoundException) {
+            return response()->json([
+                'success' => false,
+                'error_code' => 'DESTINATION_NOT_FOUND',
+                'message' => 'Rekening/e-wallet tujuan tidak ditemukan.',
+            ], 404);
         } catch (InvalidArgumentException $e) {
             return response()->json([
                 'success' => false,

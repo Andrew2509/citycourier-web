@@ -4,11 +4,15 @@ namespace App\Modules\Wallet\Models;
 
 use App\Models\Courier;
 use App\Models\User;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Facades\Crypt;
 
 class PayoutDestination extends Model
 {
+    private const ENC_PREFIX = 'enc:';
+
     protected $table = 'payout_destinations';
 
     protected $fillable = [
@@ -40,6 +44,31 @@ class PayoutDestination extends Model
     protected $hidden = [
         'account_number',
     ];
+
+    protected function accountNumber(): Attribute
+    {
+        return Attribute::make(
+            get: function ($value): string {
+                $raw = (string) ($value ?? '');
+                if ($raw === '' || ! str_starts_with($raw, self::ENC_PREFIX)) {
+                    return $raw;
+                }
+                try {
+                    return Crypt::decryptString(substr($raw, strlen(self::ENC_PREFIX)));
+                } catch (\Throwable) {
+                    return '';
+                }
+            },
+            set: function ($value): string {
+                $plain = trim((string) ($value ?? ''));
+                if ($plain === '' || str_starts_with($plain, self::ENC_PREFIX)) {
+                    return $plain;
+                }
+
+                return self::ENC_PREFIX.Crypt::encryptString($plain);
+            },
+        );
+    }
 
     public function user(): BelongsTo
     {

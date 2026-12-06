@@ -35,6 +35,17 @@ class WebhookV1Controller extends Controller
         return $this->toJsonResponse($result, 'payout');
     }
 
+    public function xenditCustomerPayout(Request $request): JsonResponse
+    {
+        $result = $this->webhookHandler->handleXenditCustomerPayout(
+            $request->headers->all(),
+            (string) $request->getContent(),
+            $request->all()
+        );
+
+        return $this->toJsonResponse($result, 'customer_payout');
+    }
+
     /**
      * @param  array{webhook: mixed, duplicate: bool, signature_valid: bool}  $result
      */
