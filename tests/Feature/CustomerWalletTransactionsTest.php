@@ -2,8 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Models\Courier;
 use App\Models\User;
 use App\Models\WalletTransaction;
+use App\Modules\Ledger\Models\WalletLedgerEntry;
 use App\Modules\Payout\Services\PayoutService;
 use App\Modules\Wallet\Services\WalletLedgerManager;
 use Illuminate\Support\Facades\Config;
@@ -24,21 +26,70 @@ class CustomerWalletTransactionsTest extends TestCase
         Config::set('payment_wallet.mode', 'sandbox');
     }
 
-    public function test_unauthenticated_and_non_customer_requests_are_rejected(): void
+    public function test_unauthenticated_and_admin_requests_are_rejected_while_dual_mode_courier_stays_isolated(): void
     {
         $this->getJson('/api/v1/customer/wallet/transactions')
             ->assertStatus(401);
 
-        $courier = User::create([
-            'name' => 'Kurir Uji',
-            'email' => 'kurir-tx@city.test',
-            'role' => 'courier',
+        $admin = User::create([
+            'name' => 'Admin Uji',
+            'email' => 'admin-tx@city.test',
+            'role' => 'admin',
         ]);
-        Sanctum::actingAs($courier);
+        Sanctum::actingAs($admin);
 
         $this->getJson('/api/v1/customer/wallet/transactions')
             ->assertStatus(403)
             ->assertJsonPath('error_code', 'CUSTOMER_ROLE_REQUIRED');
+
+        $dualUser = User::create([
+            'name' => 'Kurir Dual Mode',
+            'email' => 'kurir-tx@city.test',
+            'role' => 'courier',
+        ]);
+        $courier = Courier::create([
+            'user_id' => $dualUser->id,
+            'phone' => '081299990000',
+            'vehicle_type' => 'motor',
+            'is_verified' => true,
+            'is_active' => true,
+        ]);
+
+        $walletManager = app(WalletLedgerManager::class);
+        $courierWallet = $walletManager->getOrCreateCourierWallet($courier);
+        $walletManager->creditAvailable(
+            $courierWallet,
+            175000,
+            WalletLedgerEntry::ACCOUNT_SYSTEM_GATEWAY_CLEARING,
+            'earning',
+            'EARN-DUAL-1',
+            'idem-earn-dual-1',
+            'Pendapatan Pengiriman'
+        );
+
+        Sanctum::actingAs($dualUser);
+
+        // Saldo dan transaksi pendapatan kurir TIDAK boleh muncul di riwayat Customer Wallet
+        $this->getJson('/api/v1/customer/wallet/transactions')
+            ->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonCount(0, 'data.items');
+
+        $customerWallet = $walletManager->getOrCreateCustomerWallet($dualUser);
+        $walletManager->creditAvailable(
+            $customerWallet,
+            50000,
+            WalletLedgerEntry::ACCOUNT_SYSTEM_GATEWAY_CLEARING,
+            'topup',
+            'TOPUP-DUAL-1',
+            'idem-topup-dual-1',
+            'Top-up Pribadi'
+        );
+
+        $this->getJson('/api/v1/customer/wallet/transactions')
+            ->assertStatus(200)
+            ->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.reference_id', 'TOPUP-DUAL-1');
     }
 
     public function test_empty_paginated_filtered_and_isolated_customer_transactions(): void

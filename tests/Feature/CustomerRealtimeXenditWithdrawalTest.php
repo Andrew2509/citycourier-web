@@ -451,7 +451,7 @@ class CustomerRealtimeXenditWithdrawalTest extends TestCase
             'email' => 'kurir-blocked@city.test',
             'role' => 'courier',
         ]);
-        Courier::create([
+        $courier = Courier::create([
             'user_id' => $courierUser->id,
             'phone' => '081200001111',
             'vehicle_type' => 'motor',
@@ -509,14 +509,37 @@ class CustomerRealtimeXenditWithdrawalTest extends TestCase
             'destination_id' => $destA,
         ])->assertStatus(404);
 
-        // 19. Courier mencoba mengakses endpoint Customer -> 403 CUSTOMER_ROLE_REQUIRED
+        // 19. Dual-mode Courier memakai dompet Customer terpisah (saldo Kurir tidak tercampur), Admin tetap diblokir 403
+        $courierWallet = $walletManager->getOrCreateCourierWallet($courier);
+        $walletManager->creditAvailable(
+            $courierWallet,
+            250000,
+            \App\Modules\Ledger\Models\WalletLedgerEntry::ACCOUNT_SYSTEM_GATEWAY_CLEARING,
+            'earning',
+            'EARN-COURIER-1',
+            'idem-earn-courier-1',
+            'Pendapatan Kurir'
+        );
+
         Sanctum::actingAs($courierUser);
         $this->getJson('/api/v1/customer/wallet')
-            ->assertStatus(403)
-            ->assertJsonPath('error_code', 'CUSTOMER_ROLE_REQUIRED');
+            ->assertOk()
+            ->assertJsonPath('data.wallet_type', 'customer')
+            ->assertJsonPath('data.available_balance', 0);
+
         $this->postJson('/api/v1/customer/wallet/withdrawals', [
             'amount' => 20000,
             'destination_id' => $destA,
-        ])->assertStatus(403)->assertJsonPath('error_code', 'CUSTOMER_ROLE_REQUIRED');
+        ])->assertStatus(404);
+
+        $adminUser = User::create([
+            'name' => 'AdminWalletCheck',
+            'email' => 'admin-wallet-check@city.test',
+            'role' => 'admin',
+        ]);
+        Sanctum::actingAs($adminUser);
+        $this->getJson('/api/v1/customer/wallet')
+            ->assertStatus(403)
+            ->assertJsonPath('error_code', 'CUSTOMER_ROLE_REQUIRED');
     }
 }

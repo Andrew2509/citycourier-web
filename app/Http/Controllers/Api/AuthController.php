@@ -184,11 +184,17 @@ class AuthController extends Controller
             ]);
         } else {
             /** @var \App\Models\User $user */
-            // Update existing user role
-            $user->update(['role' => 'courier']);
+            // Pertahankan akses Customer saat pelanggan mendaftar menjadi kurir (dual-mode)
+            $currentRole = strtolower(trim((string) ($user->role ?? '')));
+            $nextRole = match ($currentRole) {
+                'customer', 'user', '', 'both' => 'both',
+                default => 'courier',
+            };
+            $updates = ['role' => $nextRole];
             if ($request->password) {
-                $user->update(['password' => Hash::make($request->password)]);
+                $updates['password'] = Hash::make($request->password);
             }
+            $user->update($updates);
         }
 
         // Handle file uploads
