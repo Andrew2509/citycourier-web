@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\VehicleCapacity;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -103,8 +104,7 @@ class Order extends Model
 
     public function getVehicleDisplayNameAttribute(): string
     {
-        $v = strtolower($this->vehicle ?? $this->shipment?->vehicle ?? 'motor');
-        return $v === 'mobil' ? 'Mobil' : 'Motor';
+        return VehicleCapacity::displayName($this->vehicle ?? $this->shipment?->vehicle ?? 'motor');
     }
 
     public function getCancelledByLabelAttribute(): ?string

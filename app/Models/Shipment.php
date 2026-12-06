@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\VehicleCapacity;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -213,7 +214,7 @@ class Shipment extends Model
             'delivery_longitude'  => $shipment->receiver_longitude,
             'package_description' => $shipment->package_description,
             'package_weight'      => $shipment->package_weight,
-            'vehicle'             => $shipment->vehicle ?? (strtolower($shipment->courier_code) === 'mobil' ? 'mobil' : 'motor'),
+            'vehicle'             => VehicleCapacity::resolve($shipment->vehicle ?? $shipment->courier_code),
             'price'               => $shipment->total_cost,
             'scheduled_pickup'    => (bool) $shipment->scheduled_pickup,
             'pickup_time'         => $shipment->pickup_time,
@@ -517,11 +518,7 @@ class Shipment extends Model
 
     public function getVehicleDisplayNameAttribute(): string
     {
-        $v = strtolower($this->vehicle ?? $this->courier_code ?? $this->courier_name ?? '');
-        if (str_contains($v, 'mobil') || str_contains($v, 'car')) {
-            return 'Mobil';
-        }
-        return 'Motor';
+        return VehicleCapacity::displayName($this->vehicle ?? $this->courier_code ?? $this->courier_name);
     }
 
     public function getSchedulePickupTextAttribute(): string

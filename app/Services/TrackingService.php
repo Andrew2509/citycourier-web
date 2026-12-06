@@ -6,6 +6,7 @@ use App\Models\Shipment;
 use App\Models\ShipmentLog;
 use App\Models\CourierLocation;
 use App\Models\Courier;
+use App\Support\VehicleCapacity;
 use Illuminate\Support\Facades\DB;
 
 class TrackingService
@@ -538,7 +539,7 @@ class TrackingService
             'sender_phone'              => $contactsAuthorized ? $shipment->sender_phone : null,
             'receiver_name'             => $shipment->receiver_name,
             'receiver_phone'            => $contactsAuthorized ? $shipment->receiver_phone : null,
-            'vehicle'                   => $shipment->vehicle_type ?? $shipment->vehicle ?? 'motor',
+            'vehicle_display_name'      => VehicleCapacity::displayName($shipment->vehicle_type ?? $shipment->vehicle ?? $shipment->courier_code ?? 'motor'),
             'package_weight'            => (float) ($shipment->package_weight ?? 1.0),
             'payment_method'            => $this->resolvePaymentMethod($shipment),
             'total_cost'                => (int) ($shipment->total_cost ?? 0),
@@ -586,7 +587,7 @@ class TrackingService
             'vehicle_model'         => $courierVehicleModel,
             'vehicle_plate'         => $courierVehiclePlate,
             'courier'               => $courierDetails,
-            'vehicle'               => !empty($courierVehicleDesc) ? $courierVehicleDesc : ($shipment->vehicle_type ?? $shipment->vehicle ?? 'motor'),
+            'vehicle'               => !empty($courierVehicleDesc) ? $courierVehicleDesc : VehicleCapacity::resolve($shipment->vehicle_type ?? $shipment->vehicle ?? $shipment->courier_code ?? 'motor'),
             'pickup_proof_photo_url'   => ($contactsAuthorized && !empty($pairedOrder?->pickup_photo))
                 ? (str_starts_with($pairedOrder->pickup_photo, 'http') ? $pairedOrder->pickup_photo : url('storage/' . ltrim($pairedOrder->pickup_photo, '/')))
                 : null,

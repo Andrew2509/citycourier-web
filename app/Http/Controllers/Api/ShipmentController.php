@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Shipment;
 use App\Services\TrackingService;
+use App\Support\VehicleCapacity;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -54,6 +55,11 @@ class ShipmentController extends Controller
             'shipping_cost'       => 'required|integer|min:0',
             'total_cost'          => 'required|integer|min:0',
             'payment_method'      => 'nullable|in:COD,TUNAI,VA,QRIS',
+            'vehicle_type'        => ['nullable', 'string', 'in:' . implode(',', VehicleCapacity::validationTokens())],
+            'vehicle'             => ['nullable', 'string', 'in:' . implode(',', VehicleCapacity::validationTokens())],
+            'length'              => 'nullable|numeric|min:0',
+            'width'               => 'nullable|numeric|min:0',
+            'height'              => 'nullable|numeric|min:0',
         ]);
 
         if ($validator->fails()) {
@@ -62,6 +68,35 @@ class ShipmentController extends Controller
                 'message' => 'Validasi gagal.',
                 'errors'  => $validator->errors(),
             ], 422);
+        }
+
+        $requestedVehicle = $request->input('vehicle_type')
+            ?? $request->input('vehicle')
+            ?? (VehicleCapacity::isVehicleKey((string) $request->courier_code) ? $request->courier_code : null);
+
+        if ($requestedVehicle !== null) {
+            $canonicalVehicle = VehicleCapacity::normalize((string) $requestedVehicle);
+            if ($canonicalVehicle !== null) {
+                $capacityCheck = VehicleCapacity::validateCapacity(
+                    $canonicalVehicle,
+                    (float) $request->package_weight,
+                    (float) ($request->length ?? 0),
+                    (float) ($request->width ?? 0),
+                    (float) ($request->height ?? 0),
+                );
+                if (!$capacityCheck['valid']) {
+                    return response()->json([
+                        'success'             => false,
+                        'error_code'          => 'VEHICLE_CAPACITY_EXCEEDED',
+                        'message'             => $capacityCheck['reason'],
+                        'recommended_vehicle' => $capacityCheck['recommended_vehicle'],
+                        'recommended_name'    => $capacityCheck['recommended_name'],
+                        'errors'              => [
+                            'vehicle' => [$capacityCheck['reason']],
+                        ],
+                    ], 422);
+                }
+            }
         }
 
         // Identitas pemilik pesanan selalu mengambil nama akun Customer yang sedang login
@@ -121,7 +156,7 @@ class ShipmentController extends Controller
             'courier_code'        => $request->courier_code,
             'courier_name'        => $request->courier_name,
             'courier_service'     => $request->courier_service,
-            'vehicle'             => $request->input('vehicle_type', $request->input('vehicle', strtolower($request->courier_code) === 'mobil' ? 'mobil' : 'motor')),
+            'vehicle'             => VehicleCapacity::resolve($request->input('vehicle_type') ?? $request->input('vehicle') ?? $request->courier_code),
             'length'              => $request->length,
             'width'               => $request->width,
             'height'              => $request->height,
@@ -278,10 +313,13 @@ class ShipmentController extends Controller
                 'rating_avg'   => $courier->rating_avg !== null ? (float) $courier->rating_avg : null,
                 'rating_count' => (int) ($courier->rating_count ?? 0),
             ];
-        } elseif (!empty($data['courier_name']) && in_array(strtolower((string) $data['courier_name']), ['motor', 'mobil'], true)) {
+        } elseif (!empty($data['courier_name']) && VehicleCapacity::isVehicleKey((string) $data['courier_name'])) {
             // Belum ada kurir manusia yang ditugaskan (field courier_name lama menyimpan jenis kendaraan)
             $data['assigned_courier_name'] = null;
         }
+
+        $data['vehicle'] = VehicleCapacity::resolve($data['vehicle'] ?? $data['courier_code'] ?? null);
+        $data['vehicle_display_name'] = $shipment->vehicle_display_name;
 
         $review = null;
         if ($hasReviewsTable) {
