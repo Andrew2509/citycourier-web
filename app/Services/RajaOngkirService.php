@@ -2,7 +2,9 @@
 
 namespace App\Services;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class RajaOngkirService
 {
@@ -131,15 +133,65 @@ class RajaOngkirService
 
     private function decodeResponse($response): array
     {
+        $httpStatus = $response->status();
         $json = $response->json();
         if (is_array($json)) {
+            $json['http_status'] = $httpStatus;
+            if ($httpStatus >= 400 && empty($json['message'])) {
+                $json['message'] = $json['meta']['message']
+                    ?? $json['rajaongkir']['status']['description']
+                    ?? ('Provider RajaOngkir mengembalikan HTTP ' . $httpStatus . '.');
+            }
             return $json;
         }
 
         return [
             'status' => false,
-            'http_status' => $response->status(),
-            'message' => 'Respons tidak valid dari server RajaOngkir (HTTP ' . $response->status() . ').',
+            'http_status' => $httpStatus,
+            'message' => 'Respons tidak valid dari server RajaOngkir (HTTP ' . $httpStatus . ').',
+        ];
+    }
+
+    private function mapUpstreamFailure(array $decoded, string $origin, string $destination, int $weightGrams): array
+    {
+        $httpStatus = (int) ($decoded['http_status'] ?? 400);
+        $rawMessage = (string) ($decoded['meta']['message']
+            ?? $decoded['rajaongkir']['status']['description']
+            ?? $decoded['message']
+            ?? 'Gagal menghitung ongkos kirim.');
+
+        $errorCode = match (true) {
+            $httpStatus === 401 || $httpStatus === 403 => 'API_KEY_INVALID',
+            $httpStatus === 429 => 'RATE_LIMITED',
+            $httpStatus === 408 || $httpStatus === 504 => 'PROVIDER_TIMEOUT',
+            $httpStatus >= 500 => 'PROVIDER_UNAVAILABLE',
+            default => 'REGION_ID_INVALID',
+        };
+
+        $friendlyMessage = match ($errorCode) {
+            'API_KEY_INVALID' => 'Autentikasi API key penyedia ongkos kirim gagal atau tidak valid.',
+            'RATE_LIMITED' => 'Permintaan ke penyedia tarif sedang dibatasi (rate limit). Silakan tunggu sebentar dan coba lagi.',
+            'PROVIDER_TIMEOUT' => 'Koneksi ke penyedia tarif timeout. Silakan tekan Coba Lagi.',
+            'PROVIDER_UNAVAILABLE' => 'Layanan penyedia tarif pengiriman sedang mengalami gangguan. Silakan coba beberapa saat lagi.',
+            default => "ID wilayah asal/tujuan tidak valid untuk perhitungan tarif ({$rawMessage}).",
+        };
+
+        Log::warning('RajaOngkir upstream error', [
+            'error_code' => $errorCode,
+            'http_status' => $httpStatus,
+            'provider' => $this->provider,
+            'origin' => $origin,
+            'destination' => $destination,
+            'weight_grams' => $weightGrams,
+            'upstream_message' => $rawMessage,
+        ]);
+
+        return [
+            'status' => false,
+            'http_status' => $httpStatus,
+            'error_code' => $errorCode,
+            'message' => $friendlyMessage,
+            'upstream_message' => $rawMessage,
         ];
     }
 
@@ -195,11 +247,11 @@ class RajaOngkirService
 
     /**
      * Calculate shipping cost.
-     * 
-     * @param int $origin City ID
-     * @param int $destination City ID
-     * @param int $weight Weight in grams
-     * @param string $courier jne, pos, tiki
+     *
+     * @param string|int $origin District / City ID (Komerce uses district ID)
+     * @param string|int $destination District / City ID (Komerce uses district ID)
+     * @param int|float $weight Weight in grams
+     * @param string $courier jne:pos:tiki:sicepat:jnt
      */
     public function calculateCost($origin, $destination, $weight, $courier)
     {
@@ -207,32 +259,118 @@ class RajaOngkirService
             return $this->disabledPayload();
         }
 
+        if (!$this->hasApiKey()) {
+            Log::error('RajaOngkir API key missing during calculateCost');
+            return [
+                'status' => false,
+                'http_status' => 401,
+                'error_code' => 'API_KEY_INVALID',
+                'message' => 'API key RajaOngkir belum dikonfigurasi pada server.',
+            ];
+        }
+
+        $originId = trim((string) $origin);
+        $destinationId = trim((string) $destination);
+        $weightGrams = (int) round((float) $weight);
+
+        if ($originId === '' || $destinationId === '') {
+            return [
+                'status' => false,
+                'http_status' => 422,
+                'error_code' => 'REGION_NOT_FOUND',
+                'message' => 'Kode wilayah asal dan tujuan wajib diisi.',
+            ];
+        }
+
+        if ($weightGrams < 1 || $weightGrams > 1000000) {
+            return [
+                'status' => false,
+                'http_status' => 422,
+                'error_code' => 'INVALID_WEIGHT',
+                'message' => 'Berat pengiriman harus antara 1 gram hingga 1.000 Kg (1.000.000 gram).',
+            ];
+        }
+
         try {
             if ($this->provider === 'komerce') {
-                $url = $this->baseUrl . '/calculate/district/domestic-cost';
                 $data = [
-                    'origin' => $origin,
-                    'destination' => $destination,
-                    'weight' => $weight,
+                    'origin' => $originId,
+                    'destination' => $destinationId,
+                    'weight' => $weightGrams,
                     'courier' => $courier,
                     'price' => 'lowest',
                 ];
 
                 $response = $this->httpClient()
                     ->asForm()
-                    ->post($url, $data);
+                    ->post($this->baseUrl . '/calculate/district/domestic-cost', $data);
+                $decoded = $this->decodeResponse($response);
+
+                // Jika Komerce menolak ID (HTTP 4xx, mis. client masih mengirim village/domestic-destination ID),
+                // coba fallback ke endpoint /calculate/domestic-cost sebelum melaporkan error.
+                if ($response->status() === 400 || $response->status() === 404 || $response->status() === 422) {
+                    $fallbackResp = $this->httpClient()
+                        ->asForm()
+                        ->post($this->baseUrl . '/calculate/domestic-cost', $data);
+                    $fallbackDecoded = $this->decodeResponse($fallbackResp);
+                    $fallbackOk = ($fallbackDecoded['status'] ?? null) === true
+                        || (($fallbackDecoded['meta']['status'] ?? '') === 'success');
+                    if ($fallbackResp->successful() && $fallbackOk) {
+                        return $fallbackDecoded;
+                    }
+                }
+
+                $isSuccess = ($decoded['status'] ?? null) === true
+                    || (($decoded['meta']['status'] ?? '') === 'success');
+                if ($response->successful() && $isSuccess) {
+                    return $decoded;
+                }
+
+                return $this->mapUpstreamFailure($decoded, $originId, $destinationId, $weightGrams);
             } else {
                 $response = $this->httpClient()->post($this->baseUrl . '/cost', [
-                    'origin' => $origin,
-                    'destination' => $destination,
-                    'weight' => $weight,
+                    'origin' => $originId,
+                    'destination' => $destinationId,
+                    'weight' => $weightGrams,
                     'courier' => $courier,
                 ]);
-            }
+                $decoded = $this->decodeResponse($response);
+                $roCode = (int) ($decoded['rajaongkir']['status']['code'] ?? 0);
+                if ($response->successful() && $roCode === 200) {
+                    return $decoded;
+                }
 
-            return $this->decodeResponse($response);
+                return $this->mapUpstreamFailure($decoded, $originId, $destinationId, $weightGrams);
+            }
+        } catch (ConnectionException $e) {
+            Log::warning('RajaOngkir calculateCost timeout/connection error', [
+                'provider' => $this->provider,
+                'origin' => $originId,
+                'destination' => $destinationId,
+                'weight_grams' => $weightGrams,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [
+                'status' => false,
+                'http_status' => 504,
+                'error_code' => 'PROVIDER_TIMEOUT',
+                'message' => 'Waktu koneksi ke penyedia tarif habis. Silakan tekan Coba Lagi.',
+            ];
         } catch (\Exception $e) {
-            return ['status' => false, 'message' => $e->getMessage()];
+            Log::error('RajaOngkir calculateCost unexpected error', [
+                'provider' => $this->provider,
+                'origin' => $originId,
+                'destination' => $destinationId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [
+                'status' => false,
+                'http_status' => 503,
+                'error_code' => 'PROVIDER_UNAVAILABLE',
+                'message' => 'Gagal menghubungi layanan ongkos kirim: ' . $e->getMessage(),
+            ];
         }
     }
 

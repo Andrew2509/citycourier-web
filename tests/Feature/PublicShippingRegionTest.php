@@ -158,4 +158,171 @@ class PublicShippingRegionTest extends TestCase
                 && $request->hasHeader('key', 'custom-komerce-key');
         });
     }
+
+    public function test_match_region_and_cost_resolve_komerce_district_ids_and_real_courier_names(): void
+    {
+        \Illuminate\Support\Facades\Cache::flush();
+
+        Http::fake([
+            'https://rajaongkir.komerce.id/api/v1/destination/domestic-destination*' => function ($request) {
+                $q = strtolower((string) $request->url());
+                if (str_contains($q, 'baratajaya')) {
+                    return Http::response([
+                        'meta' => ['status' => 'success'],
+                        'data' => [[
+                            'id' => 69242,
+                            'subdistrict_name' => 'BARATAJAYA',
+                            'district_name' => 'GUBENG',
+                            'city_name' => 'SURABAYA',
+                            'province_name' => 'JAWA TIMUR',
+                            'zip_code' => '60284',
+                        ]],
+                    ], 200);
+                }
+
+                return Http::response([
+                    'meta' => ['status' => 'success'],
+                    'data' => [[
+                        'id' => 69315,
+                        'subdistrict_name' => 'GEBANG PUTIH',
+                        'district_name' => 'SUKOLILO',
+                        'city_name' => 'SURABAYA',
+                        'province_name' => 'JAWA TIMUR',
+                        'zip_code' => '60117',
+                    ]],
+                ], 200);
+            },
+            'https://rajaongkir.komerce.id/api/v1/destination/province' => Http::response([
+                'meta' => ['status' => 'success'],
+                'data' => [
+                    ['id' => 18, 'name' => 'JAWA TIMUR'],
+                ],
+            ], 200),
+            'https://rajaongkir.komerce.id/api/v1/destination/city/18' => Http::response([
+                'meta' => ['status' => 'success'],
+                'data' => [
+                    ['id' => 577, 'name' => 'SURABAYA'],
+                ],
+            ], 200),
+            'https://rajaongkir.komerce.id/api/v1/destination/district/577' => Http::response([
+                'meta' => ['status' => 'success'],
+                'data' => [
+                    ['id' => 5895, 'name' => 'SUKOLILO'],
+                    ['id' => 5880, 'name' => 'GUBENG'],
+                ],
+            ], 200),
+            'https://rajaongkir.komerce.id/api/v1/calculate/district/domestic-cost' => Http::response([
+                'meta' => ['status' => 'success'],
+                'data' => [
+                    ['code' => 'jne', 'name' => 'Jalur Nugraha Ekakurir (JNE)', 'service' => 'CTC', 'description' => 'JNE City Courier', 'cost' => 90000, 'etd' => '1-2 day'],
+                    ['code' => 'sicepat', 'name' => 'SiCepat Express', 'service' => 'GOKIL', 'description' => 'Cargo Kilat', 'cost' => 31400, 'etd' => '3-5 day'],
+                ],
+            ], 200),
+        ]);
+
+        // 1. match-region menyelesaikan District ID Komerce (5895 dan 5880) bukan hanya village ID (69315 / 69242)
+        $originMatch = $this->postJson('/api/shipping/match-region', [
+            'lat' => -7.2912,
+            'lng' => 112.7912,
+            'district' => 'Sukolilo',
+            'city' => 'Surabaya',
+            'province' => 'Jawa Timur',
+        ]);
+        $originMatch->assertOk()
+            ->assertJsonPath('matched', true)
+            ->assertJsonPath('rajaongkir_region_id', '5895')
+            ->assertJsonPath('rajaongkir_district_id', '5895')
+            ->assertJsonPath('rajaongkir_city_id', '577');
+
+        $destMatch = $this->postJson('/api/shipping/match-region', [
+            'lat' => -7.2903,
+            'lng' => 112.7582,
+            'village' => 'Baratajaya',
+            'district' => 'Gubeng',
+            'city' => 'Surabaya',
+            'province' => 'Jawa Timur',
+        ]);
+        $destMatch->assertOk()
+            ->assertJsonPath('matched', true)
+            ->assertJsonPath('rajaongkir_region_id', '5880')
+            ->assertJsonPath('rajaongkir_district_id', '5880')
+            ->assertJsonPath('postal_code', '60284');
+
+        // 2. Hitung tarif memakai code & name asli Komerce (bukan UNKNOWN)
+        $costResp = $this->postJson('/api/shipping/cost', [
+            'origin' => '5895',
+            'destination' => '5880',
+            'weight' => 10000,
+            'courier' => 'jne:pos:tiki:sicepat:jnt',
+        ]);
+        $costResp->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.0.code', 'jne')
+            ->assertJsonPath('data.0.name', 'Jalur Nugraha Ekakurir (JNE)')
+            ->assertJsonPath('data.1.code', 'sicepat');
+    }
+
+    public function test_calculate_cost_validates_weight_handles_empty_services_timeout_and_invalid_key(): void
+    {
+        // Berat nol / negatif / terlalu besar ditolak 422
+        $this->postJson('/api/shipping/cost', [
+            'origin' => '5895',
+            'destination' => '5880',
+            'weight' => 0,
+            'courier' => 'jne',
+        ])->assertStatus(422)->assertJsonPath('error_code', 'VALIDATION_ERROR');
+
+        $this->postJson('/api/shipping/cost', [
+            'origin' => '5895',
+            'destination' => '5880',
+            'weight' => 2000000,
+            'courier' => 'jne',
+        ])->assertStatus(422)->assertJsonPath('error_code', 'VALIDATION_ERROR');
+
+        // Daftar layanan kosong mengembalikan NO_SERVICES_AVAILABLE (HTTP 200)
+        Http::fake([
+            'https://rajaongkir.komerce.id/api/v1/calculate/district/domestic-cost' => Http::response([
+                'meta' => ['status' => 'success'],
+                'data' => [],
+            ], 200),
+        ]);
+        $this->postJson('/api/shipping/cost', [
+            'origin' => '5895',
+            'destination' => '5880',
+            'weight' => 1000,
+            'courier' => 'jne',
+        ])->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('error_code', 'NO_SERVICES_AVAILABLE');
+    }
+
+    public function test_calculate_cost_returns_structured_401_on_invalid_api_key(): void
+    {
+        Http::fake([
+            'https://rajaongkir.komerce.id/api/v1/calculate/district/domestic-cost' => Http::response([
+                'meta' => ['message' => 'Invalid API key'],
+            ], 401),
+        ]);
+        $this->postJson('/api/shipping/cost', [
+            'origin' => '5895',
+            'destination' => '5880',
+            'weight' => 1000,
+            'courier' => 'jne',
+        ])->assertStatus(401)->assertJsonPath('error_code', 'API_KEY_INVALID');
+    }
+
+    public function test_calculate_cost_returns_structured_504_on_timeout(): void
+    {
+        Http::fake([
+            '*' => function () {
+                throw new \Illuminate\Http\Client\ConnectionException('Connection timed out');
+            },
+        ]);
+        $this->postJson('/api/shipping/cost', [
+            'origin' => '5895',
+            'destination' => '5880',
+            'weight' => 1000,
+            'courier' => 'jne',
+        ])->assertStatus(504)->assertJsonPath('error_code', 'PROVIDER_TIMEOUT');
+    }
 }

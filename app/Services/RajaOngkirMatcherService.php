@@ -90,24 +90,23 @@ class RajaOngkirMatcherService
         }
 
         // Attempt 1: Try live Komerce / RajaOngkir API if configured
-        if ($this->rajaOngkir->getProvider() === 'komerce' && (!empty($cleanDistrict) || !empty($cleanCity))) {
+        if ($this->rajaOngkir->getProvider() === 'komerce' && $this->rajaOngkir->hasValidKey() && (!empty($cleanDistrict) || !empty($cleanCity) || !empty($cleanVillage))) {
             try {
-                $searchQuery = trim(($cleanDistrict ?: $cleanVillage) . ' ' . $cleanCity);
-                $apiRes = $this->rajaOngkir->searchDestination($searchQuery);
-                if (!empty($apiRes['data']) && is_array($apiRes['data'])) {
-                    $bestCandidate = null;
-                    $bestScore = 0;
+                $searchQuery = trim(($cleanVillage ?: $cleanDistrict) . ' ' . $cleanCity);
+                $apiRes = $searchQuery !== '' ? $this->rajaOngkir->searchDestination($searchQuery) : [];
+                $bestCandidate = null;
+                $bestScore = 0;
 
+                if (!empty($apiRes['data']) && is_array($apiRes['data'])) {
                     foreach ($apiRes['data'] as $cand) {
                         $candCity = $this->cleanName($cand['city_name'] ?? '');
                         $candDist = $this->cleanName($cand['district_name'] ?? '');
                         $candProv = $this->cleanName($cand['province_name'] ?? '');
 
-                        // STRICT HIERARCHY RULE: Province must match if detected or present in address
                         if (!empty($cleanProvince)) {
                             $provMatch = str_contains($candProv, $cleanProvince) || str_contains($cleanProvince, $candProv);
                             if (!$provMatch && !empty($formatted) && !str_contains(mb_strtolower($formatted), $candProv)) {
-                                continue; // Reject candidate from wrong province!
+                                continue;
                             }
                         }
 
@@ -115,22 +114,16 @@ class RajaOngkirMatcherService
                         if (!empty($cleanProvince) && (str_contains($candProv, $cleanProvince) || str_contains($cleanProvince, $candProv))) {
                             $score += 20;
                         }
-
-                        // City matching
                         if (!empty($cleanCity) && (str_contains($candCity, $cleanCity) || str_contains($cleanCity, $candCity))) {
                             $score += 35;
                         } elseif (!empty($formatted) && str_contains(mb_strtolower($formatted), $candCity)) {
                             $score += 30;
                         }
-
-                        // District matching
                         if (!empty($cleanDistrict) && (str_contains($candDist, $cleanDistrict) || str_contains($cleanDistrict, $candDist))) {
                             $score += 35;
                         } elseif (!empty($formatted) && str_contains(mb_strtolower($formatted), $candDist)) {
                             $score += 25;
                         }
-
-                        // Village clue matching
                         if (!empty($cleanVillage)) {
                             $subName = $this->cleanName($cand['subdistrict_name'] ?? '');
                             if (!empty($subName) && (str_contains($subName, $cleanVillage) || str_contains($cleanVillage, $subName))) {
@@ -143,39 +136,76 @@ class RajaOngkirMatcherService
                             $bestCandidate = $cand;
                         }
                     }
+                }
 
-                    if ($bestCandidate !== null) {
-                        $subId = $bestCandidate['subdistrict_id'] ?? ($bestCandidate['district_id'] ?? ($bestCandidate['id'] ?? null));
-                        $cityId = $bestCandidate['city_id'] ?? null;
-                        if ($subId || $cityId) {
-                            $verifiedZip = $bestCandidate['zip_code'] ?? ($bestCandidate['postal_code'] ?? null);
-                            return [
-                                'matched'                   => true,
-                                'rajaongkir_region_id'      => (string)($subId ?: $cityId),
-                                'rajaongkir_subdistrict_id' => (string)($subId ?? ''),
-                                'rajaongkir_city_id'        => (string)($cityId ?? ''),
-                                'province_id'               => (string)($bestCandidate['province_id'] ?? ''),
-                                'village'                   => $village ?: null,
-                                'subdistrict_name'          => $bestCandidate['subdistrict_name'] ?? ($bestCandidate['district_name'] ?? $district),
-                                'district_name'             => $bestCandidate['district_name'] ?? $district,
-                                'city_name'                 => $bestCandidate['city_name'] ?? $city,
-                                'province_name'             => $bestCandidate['province_name'] ?? $province,
-                                'postal_code'               => $verifiedZip,
-                                'postal_code_verified'      => !empty($verifiedZip),
-                                'full_label'                => implode(', ', array_filter([
-                                    $village ?: null,
-                                    $bestCandidate['district_name'] ?? $district,
-                                    $bestCandidate['city_name'] ?? $city
-                                ])),
-                                'formatted_address'         => $formatted,
-                                'latitude'                  => $lat,
-                                'longitude'                 => $lng,
-                                'status_badge'              => '✓ Wilayah terdeteksi otomatis',
-                                'source'                    => 'komerce_api',
-                                'confidence_score'          => $bestScore,
-                            ];
+                $targetProv = $bestCandidate['province_name'] ?? ($province ?: $cleanProvince);
+                $targetCity = $bestCandidate['city_name'] ?? ($city ?: $cleanCity);
+                $targetDist = $bestCandidate['district_name'] ?? ($district ?: $cleanDistrict);
+                if (empty($targetDist)) {
+                    $localMasterHint = $this->lookupMasterDataset($cleanVillage, $cleanDistrict, $cleanCity, $cleanProvince, $formatted);
+                    if (!empty($localMasterHint['district_name'])) {
+                        $targetDist = $localMasterHint['district_name'];
+                        if (empty($targetCity)) {
+                            $targetCity = $localMasterHint['city_name'] ?? $targetCity;
+                        }
+                        if (empty($targetProv)) {
+                            $targetProv = $localMasterHint['province_name'] ?? $targetProv;
                         }
                     }
+                }
+
+                // Selesaikan District ID resmi Komerce (/destination/district/{cityId}) karena
+                // endpoint /calculate/district/domestic-cost membutuhkan district_id, bukan village id dari domestic-destination.
+                $resolvedHierarchy = $this->resolveKomerceHierarchy(
+                    $this->cleanName((string) $targetProv),
+                    $this->cleanName((string) $targetCity),
+                    $this->cleanName((string) $targetDist),
+                    $formatted
+                );
+
+                $districtId = $resolvedHierarchy['district_id']
+                    ?? ($bestCandidate['district_id'] ?? null);
+                $cityId = $resolvedHierarchy['city_id']
+                    ?? ($bestCandidate['city_id'] ?? null);
+                $provId = $resolvedHierarchy['province_id']
+                    ?? ($bestCandidate['province_id'] ?? null);
+                $villageId = $bestCandidate['subdistrict_id']
+                    ?? ($bestCandidate['id'] ?? null);
+
+                $primaryRegionId = $districtId ?: ($cityId ?: $villageId);
+                if ($primaryRegionId) {
+                    $verifiedZip = $bestCandidate['zip_code'] ?? ($bestCandidate['postal_code'] ?? null);
+                    $finalDistName = $resolvedHierarchy['district_name'] ?? ($bestCandidate['district_name'] ?? $district);
+                    $finalCityName = $resolvedHierarchy['city_name'] ?? ($bestCandidate['city_name'] ?? $city);
+                    $finalProvName = $resolvedHierarchy['province_name'] ?? ($bestCandidate['province_name'] ?? $province);
+
+                    return [
+                        'matched'                   => true,
+                        'rajaongkir_region_id'      => (string) $primaryRegionId,
+                        'rajaongkir_district_id'    => (string) ($districtId ?? ''),
+                        'rajaongkir_subdistrict_id' => (string) ($districtId ?: ($villageId ?? '')),
+                        'rajaongkir_village_id'     => (string) ($villageId ?? ''),
+                        'rajaongkir_city_id'        => (string) ($cityId ?? ''),
+                        'province_id'               => (string) ($provId ?? ''),
+                        'village'                   => $village ?: null,
+                        'subdistrict_name'          => $bestCandidate['subdistrict_name'] ?? ($finalDistName ?: $district),
+                        'district_name'             => $finalDistName,
+                        'city_name'                 => $finalCityName,
+                        'province_name'             => $finalProvName,
+                        'postal_code'               => $verifiedZip,
+                        'postal_code_verified'      => !empty($verifiedZip),
+                        'full_label'                => implode(', ', array_filter([
+                            $village ?: null,
+                            $finalDistName,
+                            $finalCityName
+                        ])),
+                        'formatted_address'         => $formatted,
+                        'latitude'                  => $lat,
+                        'longitude'                 => $lng,
+                        'status_badge'              => '✓ Wilayah terdeteksi otomatis',
+                        'source'                    => $districtId ? 'komerce_district_api' : 'komerce_api',
+                        'confidence_score'          => max($bestScore, $districtId ? 95 : 0),
+                    ];
                 }
             } catch (\Exception $e) {
                 Log::warning('Matcher live search exception: ' . $e->getMessage());
@@ -414,24 +444,129 @@ class RajaOngkirMatcherService
     }
 
     /**
+     * Resolve official Komerce province_id, city_id, and district_id via hierarchy lookup
+     * (/destination/province -> /destination/city/{province} -> /destination/district/{city}).
+     *
+     * @return array{province_id?: string, province_name?: string, city_id?: string, city_name?: string, district_id?: string, district_name?: string}
+     */
+    protected function resolveKomerceHierarchy(string $cleanProvince, string $cleanCity, string $cleanDistrict, ?string $formatted): array
+    {
+        if ($cleanProvince === '' && $cleanCity === '' && $formatted === null) {
+            return [];
+        }
+
+        $fmtLower = $formatted ? mb_strtolower($formatted, 'UTF-8') : '';
+        $provinces = $this->getProvincesList();
+
+        $matchedProvince = null;
+        foreach ($provinces as $p) {
+            $pName = $this->cleanName($p['province'] ?? ($p['province_name'] ?? ''));
+            if ($pName === '') {
+                continue;
+            }
+            if (($cleanProvince !== '' && ($pName === $cleanProvince || str_contains($pName, $cleanProvince) || str_contains($cleanProvince, $pName)))
+                || ($fmtLower !== '' && str_contains($fmtLower, $pName))) {
+                $matchedProvince = $p;
+                break;
+            }
+        }
+
+        if ($matchedProvince === null) {
+            return [];
+        }
+
+        $provinceId = (string) ($matchedProvince['province_id'] ?? '');
+        $provinceName = (string) ($matchedProvince['province'] ?? ($matchedProvince['province_name'] ?? ''));
+        if ($provinceId === '') {
+            return [];
+        }
+
+        $cities = $this->getCitiesList($provinceId);
+        $matchedCity = null;
+        foreach ($cities as $c) {
+            $cName = $this->cleanName($c['city_name'] ?? '');
+            if ($cName === '') {
+                continue;
+            }
+            if (($cleanCity !== '' && ($cName === $cleanCity || str_contains($cName, $cleanCity) || str_contains($cleanCity, $cName)))
+                || ($fmtLower !== '' && str_contains($fmtLower, $cName))) {
+                $matchedCity = $c;
+                break;
+            }
+        }
+
+        if ($matchedCity === null) {
+            return [
+                'province_id' => $provinceId,
+                'province_name' => $provinceName,
+            ];
+        }
+
+        $cityId = (string) ($matchedCity['city_id'] ?? '');
+        $cityName = (string) ($matchedCity['city_name'] ?? '');
+        if ($cityId === '') {
+            return [
+                'province_id' => $provinceId,
+                'province_name' => $provinceName,
+            ];
+        }
+
+        $districts = $this->getDistrictsList($cityId);
+        $matchedDistrict = null;
+        if ($cleanDistrict !== '' || $fmtLower !== '') {
+            foreach ($districts as $d) {
+                $dName = $this->cleanName($d['subdistrict_name'] ?? ($d['district_name'] ?? ''));
+                if ($dName === '') {
+                    continue;
+                }
+                if (($cleanDistrict !== '' && ($dName === $cleanDistrict || str_contains($dName, $cleanDistrict) || str_contains($cleanDistrict, $dName)))
+                    || ($fmtLower !== '' && str_contains($fmtLower, $dName))) {
+                    $matchedDistrict = $d;
+                    break;
+                }
+            }
+        }
+
+        return [
+            'province_id' => $provinceId,
+            'province_name' => $provinceName,
+            'city_id' => $cityId,
+            'city_name' => $cityName,
+            'district_id' => $matchedDistrict !== null ? (string) ($matchedDistrict['subdistrict_id'] ?? '') : null,
+            'district_name' => $matchedDistrict !== null ? (string) ($matchedDistrict['subdistrict_name'] ?? '') : null,
+        ];
+    }
+
+    /**
      * Get list of cities for a province.
      */
     public function getCitiesList($provinceId = null): array
     {
         if ($this->rajaOngkir->hasValidKey()) {
+            $cacheKey = 'ro_cities_list_' . ($provinceId ?: 'all');
+            $cached = \Illuminate\Support\Facades\Cache::get($cacheKey);
+            if (is_array($cached) && !empty($cached)) {
+                return $cached;
+            }
+
             $live = $this->rajaOngkir->getCities($provinceId);
             if (!empty($live['rajaongkir']['results'])) {
+                \Illuminate\Support\Facades\Cache::put($cacheKey, $live['rajaongkir']['results'], 3600);
                 return $live['rajaongkir']['results'];
             }
             if (!empty($live['data']) && is_array($live['data'])) {
-                return array_map(function($c) {
+                $mapped = array_map(function($c) use ($provinceId) {
                     return [
                         'city_id'     => (string)($c['city_id'] ?? ($c['id'] ?? '')),
                         'city_name'   => $c['city_name'] ?? ($c['name'] ?? ''),
                         'type'        => $c['type'] ?? 'Kota',
-                        'province_id' => (string)($c['province_id'] ?? ''),
+                        'province_id' => (string)(($c['province_id'] ?? '') !== '' ? $c['province_id'] : ($provinceId ?? '')),
                     ];
                 }, $live['data']);
+                if (!empty($mapped)) {
+                    \Illuminate\Support\Facades\Cache::put($cacheKey, $mapped, 3600);
+                }
+                return $mapped;
             }
         }
 
@@ -455,18 +590,29 @@ class RajaOngkirMatcherService
     public function getDistrictsList($cityId): array
     {
         if ($this->rajaOngkir->hasValidKey()) {
+            $cacheKey = 'ro_districts_list_' . $cityId;
+            $cached = \Illuminate\Support\Facades\Cache::get($cacheKey);
+            if (is_array($cached) && !empty($cached)) {
+                return $cached;
+            }
+
             $live = $this->rajaOngkir->getDistricts($cityId);
             if (!empty($live['rajaongkir']['results'])) {
+                \Illuminate\Support\Facades\Cache::put($cacheKey, $live['rajaongkir']['results'], 3600);
                 return $live['rajaongkir']['results'];
             }
             if (!empty($live['data']) && is_array($live['data'])) {
-                return array_map(function($d) {
+                $mapped = array_map(function($d) use ($cityId) {
                     return [
                         'subdistrict_id'   => (string)($d['subdistrict_id'] ?? ($d['kecamatan_id'] ?? ($d['id'] ?? ''))),
                         'subdistrict_name' => $d['subdistrict_name'] ?? ($d['kecamatan_name'] ?? ($d['name'] ?? '')),
-                        'city_id'          => (string)($d['city_id'] ?? ''),
+                        'city_id'          => (string)(($d['city_id'] ?? '') !== '' ? $d['city_id'] : $cityId),
                     ];
                 }, $live['data']);
+                if (!empty($mapped)) {
+                    \Illuminate\Support\Facades\Cache::put($cacheKey, $mapped, 3600);
+                }
+                return $mapped;
             }
         }
 
