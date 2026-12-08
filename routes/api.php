@@ -35,10 +35,6 @@ Route::match(['get', 'post'], '/dana/callback', [DanaController::class, 'callbac
 Route::post('/dana/webhook', [DanaController::class, 'webhookCallback']);
 Route::post('/ovo/webhook', [App\Http\Controllers\Api\OvoController::class, 'webhook']);
 
-Route::post('/test-wa', function (\Illuminate\Http\Request $request, App\Services\WhatsAppManager $whatsapp) {
-    return $whatsapp->sendMessage($request->phone, $request->message ?? 'Test message from City Courier');
-});
-
 Route::post('/auth/google', [AuthController::class, 'loginWithGoogle']);
 Route::post('/auth/phone', [AuthController::class, 'loginWithPhone']);
 
@@ -73,13 +69,13 @@ Route::prefix('shipping')->middleware('throttle:60,1')->group(function () {
 
 Route::get('/shipments/track/{number}', [App\Http\Controllers\Api\ShipmentController::class, 'track']);
 Route::get('/shipments/{tracking_number}/tracking', [App\Http\Controllers\Api\ShipmentController::class, 'tracking']);
-Route::post('/shipments/{identifier}/cancel', [App\Http\Controllers\Api\ShipmentController::class, 'cancel']);
-
 Route::post('/payment/callback', [PaymentController::class, 'callback']);
 
-Route::post('/upload-apk', [App\Http\Controllers\Api\ApkUploadController::class, 'upload']);
+Route::post('/upload-apk', [App\Http\Controllers\Api\ApkUploadController::class, 'upload'])
+    ->middleware('throttle:5,1');
 
 Route::middleware('auth:sanctum')->group(function () {
+    Route::post('/shipments/{identifier}/cancel', [App\Http\Controllers\Api\ShipmentController::class, 'cancel']);
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/profile', [AuthController::class, 'profile']);
     Route::post('/profile/update', [AuthController::class, 'updateProfile']);

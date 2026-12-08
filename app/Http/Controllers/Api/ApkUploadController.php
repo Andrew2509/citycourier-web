@@ -16,9 +16,10 @@ class ApkUploadController extends Controller
      */
     public function upload(Request $request)
     {
-        // Simple secret key for security (change this in production)
-        $secretKey = $request->header('X-Secret-Key');
-        if ($secretKey !== env('APK_UPLOAD_SECRET', 'citycourier-secret-2024')) {
+        // Secret wajib diisi di .env (APK_UPLOAD_SECRET). Kosong = endpoint ditolak.
+        $expected = (string) config('services.apk_upload.secret', '');
+        $provided = (string) $request->header('X-Secret-Key', '');
+        if ($expected === '' || strlen($expected) < 32 || ! hash_equals($expected, $provided)) {
             return response()->json(['error' => 'Unauthorized'], 401);
         }
 

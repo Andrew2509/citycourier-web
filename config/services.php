@@ -129,4 +129,8 @@ return [
         'timeout_seconds' => (int) env('GEOCODING_TIMEOUT_SECONDS', 15),
     ],
 
+    'apk_upload' => [
+        'secret' => (string) env('APK_UPLOAD_SECRET', ''),
+    ],
+
 ];
